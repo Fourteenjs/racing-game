@@ -55,7 +55,8 @@ export function stepCar(car, input, spline, trackGrip, relics, opts) {
       : car.nosHold >= NITRO.levels[1].minHold ? 2 : 1;
     const lvl = NITRO.levels[car.nosLevel - 1];
     const power = car.perfectNos > 0 ? NITRO.perfectPower : car.nosPower * (lvl.power / 1.45);
-    car.nos = Math.max(0, car.nos - lvl.drain * dt * (car.nosMax / 3.2));
+    const drain = lvl.drain * (relics.has('saver') ? 0.75 : 1);
+    car.nos = Math.max(0, car.nos - drain * dt * (car.nosMax / 3.2));
     car._nosPower = power;
     if (car.perfectNos > 0) car.perfectNos -= dt;
     if (car.nos <= 0) { car.boosting = false; car.nosLevel = 0; }

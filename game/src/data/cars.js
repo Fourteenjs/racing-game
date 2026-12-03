@@ -87,8 +87,8 @@ export const RELICS = [
     desc: 'NOS fills 2x faster while drifting.' },
   { id: 'spikes', name: 'Bumper Spikes', cost: 500,
     desc: 'Hitting a rival costs you no speed.' },
-  { id: 'oilproof', name: 'Oil Immunity', cost: 450,
-    desc: 'Immune to oil slicks.' },
+  { id: 'saver', name: 'Nitro Saver', cost: 450,
+    desc: 'NOS drains 25% slower.' },
   { id: 'slipmaster', name: 'Slipstream Master', cost: 550,
     desc: 'Big speed boost when tailing a rival.' },
   { id: 'launch', name: 'Starting Boost', cost: 400,
@@ -133,13 +133,13 @@ export const RIVALS = [
 // 3 mini-bosses (1v1 duels after each 2-track series) + THE SOVEREIGN.
 export const BOSSES = [
   { id: 'wraith', name: 'WRAITH', color: '#8a2be2', skill: 0.94, track: 'city', style: 'technical',
-    desc: 'Mini-boss I. A ghost in the neon fog that drops EMP mines.' },
+    desc: 'Mini-boss I. A ghost in the neon fog. Untouchable in the tunnels.' },
   { id: 'nightmare', name: 'NIGHTMARE', color: '#ff2e63', skill: 0.96, track: 'dock', style: 'rammer',
     desc: 'Mini-boss II. A nightmare of steel that blocks the shortcut.' },
   { id: 'eclipse', name: 'ECLIPSE', color: '#1a1a26', skill: 0.97, track: 'cavern', style: 'technical',
     desc: 'Mini-boss III. Total darkness — only its underglow gives it away.' },
   { id: 'sovereign', name: 'THE SOVEREIGN', color: '#0a0a0a', skill: 1.0, track: 'orbital', style: 'technical',
-    desc: 'FINAL BOSS. A giant dark-aura car that drops energy obstacles behind it. Beat it to unlock the Omega Prototype and the champion crown (+2,500 CR).' },
+    desc: 'FINAL BOSS. A giant dark-aura car with perfect lines and blistering speed. Beat it to unlock the Omega Prototype and the champion crown (+2,500 CR).' },
 ];
 
 export function bossById(id) {
