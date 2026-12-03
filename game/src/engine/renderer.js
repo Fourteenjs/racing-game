@@ -1,580 +1,472 @@
-// Custom procedural pseudo-3D renderer for Neon Velocity — Ultimate Edition.
-// OutRun-style segmented road on plain canvas 2D: no libraries, no WebGL,
-// no external assets. Every texture is drawn in code (sprites are offscreen
-// canvases painted once at startup). Camera: dynamic 3D chase cam with FOV
-// kick on NOS, plus a high angled cam. Shadows are projected blobs, bloom is
-// layered additive glow, speed lines streak the screen edges at top speed.
+// renderer.js — custom raw-WebGL 3D renderer for Neon Velocity.
+// No libraries, no textures, no external assets: every surface is a
+// flat-shaded low-poly mesh built in code (MeshBuilder), lit by one
+// directional light + fog, with a gradient sky dome, a retro sun disc,
+// neon scenery and point-sprite particles. Chase / hood / high cameras,
+// FOV kick and shake on NOS.
+//
+// ZERO OBSTACLES: this file draws no hazard of any kind. The only track
+// items drawn are fun helpers — boost pads, nitro canisters, ramps.
 
-import { SEG_LEN, ROAD_HALF } from '../data/tracks.js';
+import { GL, MeshBuilder, hexRgb } from './gl.js';
+import { m4Identity, m4Multiply, m4Perspective, m4LookAt, m4Model, m4RotateZ,
+  v3Norm, clamp, lerp, mulberry32 } from './math3.js';
+import { ROAD_HALF, THEMES, TrackSpline, generateHelpers } from '../data/tracks.js';
+import { CARS } from '../data/cars.js';
 
-const DRAW_DEFAULT = 160;
+const CAR_LEN = 4.6, CAR_WID = 2.1;
 
-// ------------------------------------------------------- sprite factory
-function mkCanvas(w, h) {
-  const c = document.createElement('canvas');
-  c.width = w; c.height = h;
-  return c;
-}
+function rgb(hex) { return hexRgb(hex); }
 
-// Neon palm: curved trunk + glowing fronds.
-function drawPalm(g, w, h, glow) {
-  g.clearRect(0, 0, w, h);
-  g.strokeStyle = '#3a1c5e'; g.lineWidth = w * 0.09; g.lineCap = 'round';
-  g.beginPath(); g.moveTo(w * 0.5, h); g.quadraticCurveTo(w * 0.55, h * 0.6, w * 0.42, h * 0.28); g.stroke();
-  g.strokeStyle = glow; g.lineWidth = w * 0.03;
-  g.beginPath(); g.moveTo(w * 0.5, h); g.quadraticCurveTo(w * 0.55, h * 0.6, w * 0.42, h * 0.28); g.stroke();
-  for (let i = 0; i < 7; i++) {
-    const a = (-160 + i * 28) * Math.PI / 180;
-    const x2 = w * 0.42 + Math.cos(a) * w * 0.46;
-    const y2 = h * 0.28 + Math.sin(a) * h * 0.22 + h * 0.1;
-    g.strokeStyle = i % 2 ? '#b45cff' : '#00e5ff'; g.lineWidth = w * 0.05;
-    g.beginPath(); g.moveTo(w * 0.42, h * 0.28);
-    g.quadraticCurveTo(w * 0.42 + Math.cos(a) * w * 0.25, h * 0.28 + Math.sin(a) * h * 0.1, x2, y2);
-    g.stroke();
+export function createRenderer(canvas) {
+  const gl = new GL(canvas);
+  let track = null;
+  let spline = null;
+  let helpers = [];
+  let staticMeshes = [];   // {mesh, model} drawn every frame (fog on)
+  let skyMesh = null, sunMesh = null, sunLinesMesh = null;
+  let carMeshes = {};       // cache key -> mesh
+  let flameMesh = null;
+  let shadowMesh = null;
+  let theme = null;
+  let centroid = [0, 0, 0];
+
+  // ---------------------------------------------------------- car mesh
+  function buildCarMesh(def, bodyHex, underglowHex, isBoss) {
+    const b = new MeshBuilder();
+    const body = rgb(bodyHex);
+    const dark = [0.08, 0.08, 0.12];
+    const glass = [0.1, 0.15, 0.28];
+    const glow = rgb(underglowHex);
+    const scale = isBoss ? 1.3 : 1;
+    // Main body: long low box with a sloped nose (second box, tilted).
+    b.box(0, 0.75 * scale, 0, CAR_LEN * scale, 0.7 * scale, CAR_WID * scale, body, 0.05);
+    b.box(0, 1.0 * scale, CAR_LEN * 0.28 * scale, CAR_LEN * 0.42 * scale, 0.42 * scale, CAR_WID * 0.94 * scale, body, 0.05);
+    // Cabin (glass).
+    b.box(0, 1.45 * scale, -CAR_LEN * 0.08 * scale, CAR_LEN * 0.42 * scale, 0.55 * scale, CAR_WID * 0.8 * scale, glass, 0.25);
+    // Spoiler: thin wing on two struts.
+    b.box(0, 1.55 * scale, -CAR_LEN * 0.46 * scale, 0.18 * scale, 0.08 * scale, CAR_WID * 1.05 * scale, dark, 0.15);
+    b.box(-0.7 * scale, 1.3 * scale, -CAR_LEN * 0.46 * scale, 0.1 * scale, 0.5 * scale, 0.1 * scale, dark, 0.1);
+    b.box(0.7 * scale, 1.3 * scale, -CAR_LEN * 0.46 * scale, 0.1 * scale, 0.5 * scale, 0.1 * scale, dark, 0.1);
+    // Neon side skirts.
+    b.box(0, 0.42 * scale, 0, CAR_LEN * 0.9 * scale, 0.1 * scale, CAR_WID * 1.02 * scale, glow, 0.9);
+    // Headlights (front = +z in model space).
+    b.box(-0.7 * scale, 0.85 * scale, CAR_LEN * 0.5 * scale, 0.5 * scale, 0.18 * scale, 0.08 * scale, [1, 1, 0.85], 1);
+    b.box(0.7 * scale, 0.85 * scale, CAR_LEN * 0.5 * scale, 0.5 * scale, 0.18 * scale, 0.08 * scale, [1, 1, 0.85], 1);
+    // Taillights.
+    b.box(0, 0.9 * scale, -CAR_LEN * 0.5 * scale, CAR_WID * 0.8 * scale, 0.16 * scale, 0.08 * scale, [1, 0.15, 0.2], 1);
+    // Wheels.
+    const wy = 0.55 * scale, wr = 0.55 * scale;
+    for (const [wx, wz] of [[-1.05, 1.5], [1.05, 1.5], [-1.05, -1.5], [1.05, -1.5]]) {
+      b.wheel(wx * scale, wy, wz * scale, wr, 0.5 * scale, [0.05, 0.05, 0.07], 0);
+      // hubcap glow ring
+      b.wheel(wx * scale + (wx < 0 ? -0.26 : 0.26) * scale, wy, wz * scale, wr * 0.55, 0.06 * scale, glow, 0.8);
+    }
+    // Underglow quad (flat, just above the road).
+    b.quad([-1.6 * scale, 0.06, -2.2 * scale], [1.6 * scale, 0.06, -2.2 * scale],
+      [1.6 * scale, 0.06, 2.2 * scale], [-1.6 * scale, 0.06, 2.2 * scale], glow, 1);
+    if (isBoss) {
+      // Dark aura spikes on the roof.
+      b.cone(0, 1.9 * scale, 0, 0.5 * scale, 1.1 * scale, 4, [0.5, 0.05, 0.6], 0.9);
+      b.cone(-0.8 * scale, 1.7 * scale, -0.6 * scale, 0.35 * scale, 0.8 * scale, 4, [0.5, 0.05, 0.6], 0.9);
+      b.cone(0.8 * scale, 1.7 * scale, -0.6 * scale, 0.35 * scale, 0.8 * scale, 4, [0.5, 0.05, 0.6], 0.9);
+    }
+    return b.build(gl.gl);
   }
-  g.fillStyle = '#ffd319';
-  g.beginPath(); g.arc(w * 0.42, h * 0.3, w * 0.05, 0, Math.PI * 2); g.fill();
-}
 
-function drawPine(g, w, h) {
-  g.clearRect(0, 0, w, h);
-  g.fillStyle = '#1c0a10';
-  g.beginPath(); g.moveTo(w * 0.5, 0); g.lineTo(w * 0.95, h * 0.62); g.lineTo(w * 0.68, h * 0.62);
-  g.lineTo(w * 0.88, h * 0.88); g.lineTo(w * 0.12, h * 0.88); g.lineTo(w * 0.32, h * 0.62);
-  g.lineTo(w * 0.05, h * 0.62); g.closePath(); g.fill();
-  g.strokeStyle = '#ff7a2a'; g.lineWidth = 2;
-  g.stroke();
-  g.fillStyle = '#3a1c10'; g.fillRect(w * 0.46, h * 0.88, w * 0.08, h * 0.12);
-  g.fillStyle = '#ff5a1f';
-  g.beginPath(); g.arc(w * 0.62, h * 0.4, w * 0.05, 0, Math.PI * 2); g.fill();
-  g.beginPath(); g.arc(w * 0.36, h * 0.66, w * 0.04, 0, Math.PI * 2); g.fill();
-}
+  function getCarMesh(def, bodyHex, underglowHex, isBoss) {
+    const key = `${def.id}|${bodyHex}|${underglowHex}|${isBoss ? 'boss' : ''}`;
+    if (!carMeshes[key]) carMeshes[key] = buildCarMesh(def, bodyHex, underglowHex, isBoss);
+    return carMeshes[key];
+  }
 
-function drawBuilding(g, w, h, hue) {
-  g.clearRect(0, 0, w, h);
-  const grad = g.createLinearGradient(0, 0, 0, h);
-  grad.addColorStop(0, '#0d0d1f'); grad.addColorStop(1, '#1c1c34');
-  g.fillStyle = grad; g.fillRect(w * 0.1, 0, w * 0.8, h);
-  g.strokeStyle = hue; g.lineWidth = 2; g.strokeRect(w * 0.1, 0, w * 0.8, h);
-  for (let y = 6; y < h - 6; y += 12) {
-    for (let x = 8; x < w - 10; x += 12) {
-      if ((x * 7 + y * 13) % 5 === 0) {
-        g.fillStyle = (x + y) % 3 === 0 ? '#00e5ff' : '#ffd319';
-        g.fillRect(x, y, 6, 8);
+  function buildCommonMeshes() {
+    // Exhaust flame: a small pyramid pointing backward (-z), emissive blue.
+    const fb = new MeshBuilder();
+    const fc = [0.3, 0.7, 1];
+    const apex = [0, 0.7, -3.6];
+    const b0 = [-0.3, 0.45, -2.2], b1 = [0.3, 0.45, -2.2], b2 = [0.3, 0.95, -2.2], b3 = [-0.3, 0.95, -2.2];
+    fb.tri(b0, b1, apex, fc, 1);
+    fb.tri(b1, b2, apex, fc, 1);
+    fb.tri(b2, b3, apex, fc, 1);
+    fb.tri(b3, b0, apex, fc, 1);
+    fb.quad(b0, b1, b2, b3, fc, 1);
+    flameMesh = fb.build(gl.gl);
+    const sb = new MeshBuilder();
+    sb.disc(0, 0, 0, 2.6, 12, [0, 0, 0], 0);
+    shadowMesh = sb.build(gl.gl);
+  }
+
+  // ---------------------------------------------------------- track build
+  function buildSky(th) {
+    // Gradient dome: rings from horizon to zenith, vertex-colored.
+    const b = new MeshBuilder();
+    const R = 1500;
+    const top = rgb(th.skyTop), mid = rgb(th.skyMid), low = rgb(th.skyLow);
+    const rings = 7, segs = 24;
+    const ringY = (i) => Math.sin((i / rings) * Math.PI * 0.5) * R * 0.9 - 40;
+    const ringR = (i) => Math.cos((i / rings) * Math.PI * 0.5) * R;
+    const ringC = (i) => {
+      const t = Math.pow(i / rings, 0.65);
+      if (t < 0.5) return [lerp(low[0], mid[0], t * 2), lerp(low[1], mid[1], t * 2), lerp(low[2], mid[2], t * 2)];
+      return [lerp(mid[0], top[0], (t - 0.5) * 2), lerp(mid[1], top[1], (t - 0.5) * 2), lerp(mid[2], top[2], (t - 0.5) * 2)];
+    };
+    for (let i = 0; i < rings; i++) {
+      for (let j = 0; j < segs; j++) {
+        const a0 = (j / segs) * Math.PI * 2, a1 = ((j + 1) / segs) * Math.PI * 2;
+        const p = (ring, a) => [Math.cos(a) * ringR(ring), ringY(ring), Math.sin(a) * ringR(ring)];
+        b.quad(p(i, a0), p(i, a1), p(i + 1, a1), p(i + 1, a0), ringC(i), 1);
+      }
+    }
+    skyMesh = b.build(gl.gl);
+    // Sun disc + retro horizontal slats, billboarded toward the camera.
+    // Built in the XY plane (facing +z) so the Y-rotation billboard works.
+    const s = new MeshBuilder();
+    const sunC = rgb(th.sun[0]);
+    const sunC2 = rgb(th.sun[1]);
+    s.discZ(0, 0, 0, 130, 28, sunC, 1);
+    s.discZ(0, 0, 0.5, 95, 28, sunC2, 1);
+    sunMesh = s.build(gl.gl);
+    const sl = new MeshBuilder();
+    for (let i = 0; i < 4; i++) {
+      const y = -60 + i * 30;
+      const w = 2 * Math.sqrt(Math.max(1, 130 * 130 - y * y));
+      sl.box(0, y, 1, w, 7, 1, [0.05, 0.02, 0.12], 1);
+    }
+    sunLinesMesh = sl.build(gl.gl);
+  }
+
+  function buildTrackMeshes(tr) {
+    const th = THEMES[tr.theme];
+    theme = th;
+    spline = new TrackSpline(tr);
+    helpers = generateHelpers(tr);
+    staticMeshes = [];
+    // Track centroid for ground / mountains.
+    let cx = 0, cz = 0, minY = 1e9;
+    for (const p of tr.points) { cx += p[0]; cz += p[2]; minY = Math.min(minY, p[1]); }
+    centroid = [cx / tr.points.length, minY, cz / tr.points.length];
+
+    // --- ground plane
+    {
+      const b = new MeshBuilder();
+      const g = rgb(th.ground);
+      const S = 3200;
+      b.quad([centroid[0] - S, minY - 3, centroid[2] - S], [centroid[0] + S, minY - 3, centroid[2] - S],
+        [centroid[0] + S, minY - 3, centroid[2] + S], [centroid[0] - S, minY - 3, centroid[2] + S], g, 0);
+      staticMeshes.push({ mesh: b.build(gl.gl), model: m4Identity() });
+    }
+
+    // --- road ribbon + kerbs + lane dashes + guardrails
+    {
+      const N = spline.samples.length;
+      const step = 2; // one quad per 2 samples (~16 units)
+      const road = new MeshBuilder();
+      const kerb = new MeshBuilder();
+      const rail = new MeshBuilder();
+      const railC = rgb(th.guardrail);
+      const roadA = rgb(th.roadA), roadB = rgb(th.roadB);
+      const kerbA = rgb(th.kerbA), kerbB = rgb(th.kerbB);
+      const laneC = rgb(th.lane);
+      for (let i = 0; i < N; i += step) {
+        const a = spline.samples[i];
+        const j = (i + step) % N;
+        const b2 = spline.samples[j];
+        const edge = (smp, d) => {
+          const y = smp.pos[1] + Math.sin(smp.bank) * d;
+          return [smp.pos[0] + smp.nor[0] * d, y, smp.pos[2] + smp.nor[2] * d];
+        };
+        const col = (Math.floor(i / step) % 2 === 0) ? roadA : roadB;
+        road.quad(edge(a, -ROAD_HALF), edge(a, ROAD_HALF), edge(b2, ROAD_HALF), edge(b2, -ROAD_HALF), col, 0);
+        const kc = (Math.floor(i / step) % 2 === 0) ? kerbA : kerbB;
+        kerb.quad(edge(a, -ROAD_HALF - 1.1), edge(a, -ROAD_HALF), edge(b2, -ROAD_HALF), edge(b2, -ROAD_HALF - 1.1), kc, 0.4);
+        kerb.quad(edge(a, ROAD_HALF), edge(a, ROAD_HALF + 1.1), edge(b2, ROAD_HALF + 1.1), edge(b2, ROAD_HALF), kc, 0.4);
+        // Lane dashes down the middle.
+        if ((Math.floor(i / step) % 3) === 0) {
+          road.quad(edge(a, -0.25), edge(a, 0.25), edge(b2, 0.25), edge(b2, -0.25), laneC, 0.7);
+        }
+        // Guardrail posts every ~5 quads + a continuous rail strip.
+        if ((Math.floor(i / step) % 5) === 0) {
+          for (const side of [-1, 1]) {
+            const p = edge(a, side * (ROAD_HALF + 1.7));
+            rail.box(p[0], p[1] + 0.6, p[2], 0.3, 1.2, 0.3, railC, 0.5);
+          }
+        }
+        for (const side of [-1, 1]) {
+          const p0 = edge(a, side * (ROAD_HALF + 1.7));
+          const p1 = edge(b2, side * (ROAD_HALF + 1.7));
+          rail.quad([p0[0], p0[1] + 1.15, p0[2]], [p1[0], p1[1] + 1.15, p1[2]],
+            [p1[0], p1[1] + 0.95, p1[2]], [p0[0], p0[1] + 0.95, p0[2]], railC, 0.6);
+        }
+      }
+      staticMeshes.push({ mesh: road.build(gl.gl), model: m4Identity() });
+      staticMeshes.push({ mesh: kerb.build(gl.gl), model: m4Identity() });
+      staticMeshes.push({ mesh: rail.build(gl.gl), model: m4Identity() });
+    }
+
+    // --- mountains (low-poly cones on the horizon)
+    {
+      const b = new MeshBuilder();
+      const rng = mulberry32(tr.seed + 5);
+      const cols = [rgb('#3b1d5e'), rgb('#2a1445'), rgb('#1c2450')];
+      for (let i = 0; i < 12; i++) {
+        const a = (i / 12) * Math.PI * 2 + rng() * 0.4;
+        const r = 1050 + rng() * 350;
+        const x = centroid[0] + Math.cos(a) * r;
+        const z = centroid[2] + Math.sin(a) * r;
+        const h = 220 + rng() * 260;
+        b.cone(x, minY - 10, z, 220 + rng() * 180, h, 5, cols[i % 3], 0.15);
+      }
+      staticMeshes.push({ mesh: b.build(gl.gl), model: m4Identity() });
+    }
+
+    // --- scenery by theme
+    buildScenery(tr, th, minY);
+
+    // --- start gantry (checkered beam over the start line)
+    {
+      const b = new MeshBuilder();
+      const p0 = spline.pointAt(0, -ROAD_HALF - 1.5);
+      const p1 = spline.pointAt(0, ROAD_HALF + 1.5);
+      const yaw = spline.yawAt(0);
+      const mid = [(p0[0] + p1[0]) / 2, p0[1], (p0[2] + p1[2]) / 2];
+      b.box(-ROAD_HALF - 1.2, 3, 0, 0.8, 6, 0.8, [0.1, 0.1, 0.14], 0.2);
+      b.box(ROAD_HALF + 1.2, 3, 0, 0.8, 6, 0.8, [0.1, 0.1, 0.14], 0.2);
+      for (let i = 0; i < 8; i++) {
+        const x = -ROAD_HALF - 0.8 + i * (2 * (ROAD_HALF + 0.8)) / 8;
+        b.box(x + ((2 * (ROAD_HALF + 0.8)) / 8) / 2, 6.2, 0, (2 * (ROAD_HALF + 0.8)) / 8, 0.9, 0.9,
+          i % 2 ? [0.05, 0.05, 0.05] : [0.95, 0.95, 0.95], 0.3);
+      }
+      const model = m4Model(mid[0], mid[1], mid[2], yaw);
+      staticMeshes.push({ mesh: b.build(gl.gl), model });
+    }
+
+    // --- fun helpers: boost pads, nitro canisters, ramps (rewards only)
+    buildHelperMeshes(tr);
+    buildSky(th);
+    buildCommonMeshes();
+  }
+
+  function buildScenery(tr, th, minY) {
+    const rng = mulberry32(tr.seed + 21);
+    const b = new MeshBuilder();
+    const N = spline.samples.length;
+    const kinds = th.scenery;
+    const placeEvery = 7; // every 7th sample (~56 units), one side
+    for (let i = 10; i < N - 10; i += placeEvery) {
+      if (rng() < 0.35) continue;
+      const sm = spline.samples[i];
+      const side = rng() < 0.5 ? -1 : 1;
+      const dist = ROAD_HALF + 7 + rng() * 38;
+      const x = sm.pos[0] + sm.nor[0] * side * dist;
+      const z = sm.pos[2] + sm.nor[2] * side * dist;
+      const y = sm.pos[1];
+      const sc = 0.8 + rng() * 0.9;
+      if (kinds === 'palm') {
+        // Trunk + 5 neon fronds + glowing coconut.
+        b.prism(x, y + 5 * sc, z, 0.5 * sc, 10 * sc, 6, [0.23, 0.11, 0.37], 0);
+        for (let f = 0; f < 5; f++) {
+          const a = (f / 5) * Math.PI * 2 + rng();
+          const fx = x + Math.cos(a) * 3.2 * sc, fz = z + Math.sin(a) * 3.2 * sc;
+          b.quad([x, y + 10 * sc, z], [fx, y + 8.6 * sc, fz], [fx, y + 8.2 * sc, fz], [x, y + 9.6 * sc, z],
+            f % 2 ? rgb('#b45cff') : rgb('#00e5ff'), 0.8);
+        }
+        b.disc(x, y + 10.2 * sc, z, 0.5 * sc, 8, rgb('#ffd319'), 1);
+      } else if (kinds === 'city') {
+        const h = (14 + rng() * 30) * sc;
+        const w = (6 + rng() * 6) * sc;
+        const d = (6 + rng() * 6) * sc;
+        const hue = rng() < 0.5 ? rgb('#00e5ff') : rgb('#ff2e88');
+        b.box(x, y + h / 2, z, w, h, d, [0.05, 0.05, 0.12], 0.1,
+          { top: [0.08, 0.08, 0.18] });
+        // Lit windows: emissive strips on the face toward the road.
+        for (let wy = 3; wy < h - 2; wy += 4) {
+          if (rng() < 0.5) {
+            b.box(x - Math.sign(sm.nor[0]) * (w / 2 + 0.05) * side, y + wy, z, 0.1, 1.2, w * 0.5, hue, 0.9);
+          }
+        }
+        if (rng() < 0.3) {
+          // Hologram billboard on the roof.
+          b.box(x, y + h + 2.5 * sc, z, w * 0.9, 4.5 * sc, 0.4, hue, 1);
+        }
+      } else if (kinds === 'volcano') {
+        if (rng() < 0.55) {
+          // Burnt pine: stacked cones + lava dots.
+          b.prism(x, y + 1 * sc, z, 0.4 * sc, 2 * sc, 5, [0.23, 0.11, 0.06], 0);
+          b.cone(x, y + 2 * sc, z, 3.2 * sc, 6 * sc, 6, [0.11, 0.04, 0.06], 0.1);
+          b.cone(x, y + 6 * sc, z, 2.2 * sc, 5 * sc, 6, [0.11, 0.04, 0.06], 0.1);
+          b.disc(x + 1.2 * sc, y + 4.5 * sc, z, 0.4 * sc, 6, rgb('#ff5a1f'), 1);
+        } else {
+          // Lava pool glow on the ground.
+          b.disc(x, y + 0.15, z, (2 + rng() * 2.5) * sc, 10, rgb('#ff5a1f'), 1);
+        }
+      } else if (kinds === 'dock') {
+        if (rng() < 0.6) {
+          const cols = [rgb('#ff7a2a'), rgb('#00e5ff'), rgb('#ffd319'), rgb('#ff2e88')];
+          b.box(x, y + 1.6 * sc, z, (5 + rng() * 3) * sc, 3.2 * sc, 2.6 * sc, cols[(rng() * 4) | 0], 0.15);
+        } else {
+          // Crane: mast + jib.
+          b.box(x, y + 12 * sc, z, 1.2 * sc, 24 * sc, 1.2 * sc, [0.12, 0.12, 0.16], 0.2);
+          b.box(x + 6 * sc, y + 22 * sc, z, 14 * sc, 1 * sc, 1 * sc, rgb('#ffd319'), 0.5);
+        }
+      } else if (kinds === 'cavern') {
+        // Crystal: two cones base-to-base, glowing.
+        const c = rng() < 0.5 ? rgb('#b45cff') : rgb('#00e5ff');
+        b.cone(x, y, z, 1.6 * sc, 5 * sc, 5, c, 0.85);
+        b.cone(x, y + 5 * sc, z, 1.2 * sc, 3 * sc, 5, c, 0.85);
+        if (rng() < 0.4) b.cone(x + 4 * sc, y + 12 * sc, z + 2 * sc, 1 * sc, -4 * sc, 5, c, 0.6);
+      } else if (kinds === 'orbital') {
+        // Floating pylon + star shards.
+        b.box(x, y + 6 * sc, z, 1 * sc, 12 * sc, 1 * sc, [0.08, 0.1, 0.2], 0.3);
+        b.disc(x, y + 12.5 * sc, z, 0.9 * sc, 8, rgb('#7df9ff'), 1);
+        b.cone(x + 6 * sc, y + 2 * sc, z - 4 * sc, 0.8 * sc, 2.5 * sc, 4, rgb('#ff2975'), 0.9);
+      }
+    }
+    staticMeshes.push({ mesh: b.build(gl.gl), model: m4Identity() });
+  }
+
+  function buildHelperMeshes(tr) {
+    // Boost pads (cyan chevron arrows), nitro canisters (blue tubes) and
+    // ramps (yellow wedges). All rewards — none of them can hurt the player.
+    for (const it of helpers) {
+      const p = spline.pointAt(it.s, it.d);
+      const yaw = spline.yawAt(it.s);
+      const m = m4Model(p[0], p[1], p[2], yaw);
+      if (it.kind === 'pad') {
+        const pb = new MeshBuilder();
+        pb.quad([-2.2, 0.12, -1.6], [2.2, 0.12, -1.6], [0, 0.12, 2.4], [-2.2, 0.12, -1.6], rgb('#00e5ff'), 1);
+        pb.quad([-2.2, 0.12, -1.6], [0, 0.12, 2.4], [2.2, 0.12, -1.6], [2.2, 0.12, -1.6], rgb('#00e5ff'), 1);
+        staticMeshes.push({ mesh: pb.build(gl.gl), model: m });
+      } else if (it.kind === 'canister') {
+        const cb = new MeshBuilder();
+        cb.prism(0, 0.9, 0, 0.7, 1.8, 8, rgb('#2a7fff'), 0.7);
+        cb.prism(0, 1.9, 0, 0.35, 0.5, 8, rgb('#7df9ff'), 1);
+        staticMeshes.push({ mesh: cb.build(gl.gl), model: m });
+      } else if (it.kind === 'ramp') {
+        const rb = new MeshBuilder();
+        // Wedge: low at the front, high at the back.
+        rb.quad([-5, 0.1, -3], [5, 0.1, -3], [5, 2.6, 3], [-5, 2.6, 3], rgb('#ffd319'), 0.5);
+        rb.quad([-5, 0.1, 3], [5, 0.1, 3], [5, 2.6, 3], [-5, 2.6, 3], rgb('#ff7a2a'), 0.7);
+        staticMeshes.push({ mesh: rb.build(gl.gl), model: m });
       }
     }
   }
-  g.fillStyle = hue;
-  g.beginPath(); g.moveTo(w * 0.1, 0); g.lineTo(w * 0.5, -h * 0.06); g.lineTo(w * 0.9, 0); g.closePath(); g.fill();
-}
 
-function drawBillboard(g, w, h) {
-  g.clearRect(0, 0, w, h);
-  g.fillStyle = '#111'; g.fillRect(w * 0.44, h * 0.5, w * 0.12, h * 0.5);
-  const grad = g.createLinearGradient(0, h * 0.1, 0, h * 0.5);
-  grad.addColorStop(0, '#ff2975'); grad.addColorStop(1, '#7b2d8b');
-  g.fillStyle = grad; g.fillRect(0, h * 0.08, w, h * 0.42);
-  g.strokeStyle = '#00e5ff'; g.lineWidth = 3; g.strokeRect(0, h * 0.08, w, h * 0.42);
-  g.fillStyle = '#fff'; g.font = `bold ${Math.floor(h * 0.2)}px monospace`;
-  g.textAlign = 'center'; g.fillText('NEON', w / 2, h * 0.32);
-  g.fillStyle = '#ffd319'; g.font = `bold ${Math.floor(h * 0.12)}px monospace`;
-  g.fillText('VELOCITY', w / 2, h * 0.46);
-}
+  // ------------------------------------------------------------ render
+  function render(state) {
+    const th = theme;
+    const canvas = gl.gl.canvas;
+    gl.resize(canvas.width, canvas.height);
+    const player = state.player;
+    const yaw = spline.yawAt(player.s) + player.yaw;
+    const forward = [Math.sin(yaw), 0, Math.cos(yaw)];
+    const ppos = spline.pointAt(player.s, player.d, player.y);
+    const up = [0, 1, 0];
 
-function drawCrystal(g, w, h) {
-  g.clearRect(0, 0, w, h);
-  const shards = [[0.5, 0, 0.34, 0.5, 0.66, 0.5], [0.24, 0.25, 0.08, 0.72, 0.4, 0.72], [0.76, 0.25, 0.6, 0.72, 0.92, 0.72]];
-  const cols = ['#b45cff', '#7df9ff', '#ff2e88'];
-  shards.forEach((s, i) => {
-    g.fillStyle = cols[i];
-    g.beginPath(); g.moveTo(s[0] * w, s[1] * h); g.lineTo(s[2] * w, s[3] * h);
-    g.lineTo(s[4] * w, s[5] * h); g.closePath(); g.fill();
-    g.strokeStyle = '#fff'; g.lineWidth = 1.5; g.stroke();
-  });
-  g.fillStyle = 'rgba(255,255,255,0.75)';
-  g.fillRect(w * 0.44, h * 0.05, w * 0.04, h * 0.4);
-}
-
-function drawContainer(g, w, h, color) {
-  g.clearRect(0, 0, w, h);
-  g.fillStyle = color; g.fillRect(0, h * 0.15, w, h * 0.7);
-  g.strokeStyle = '#0a0a12'; g.lineWidth = 3;
-  for (let i = 1; i < 6; i++) { g.beginPath(); g.moveTo((w / 6) * i, h * 0.15); g.lineTo((w / 6) * i, h * 0.85); g.stroke(); }
-  g.strokeStyle = '#ffd319'; g.lineWidth = 2; g.strokeRect(0, h * 0.15, w, h * 0.7);
-  g.fillStyle = '#fff'; g.font = `bold ${Math.floor(h * 0.16)}px monospace`; g.textAlign = 'center';
-  g.fillText('N-V', w / 2, h * 0.55);
-}
-
-function drawPylon(g, w, h) {
-  g.clearRect(0, 0, w, h);
-  g.strokeStyle = '#7df9ff'; g.lineWidth = w * 0.08;
-  g.beginPath(); g.moveTo(w * 0.2, h); g.lineTo(w * 0.5, 0); g.lineTo(w * 0.8, h); g.stroke();
-  g.beginPath(); g.moveTo(w * 0.08, h * 0.7); g.lineTo(w * 0.92, h * 0.7); g.stroke();
-  g.fillStyle = '#ff2975';
-  g.beginPath(); g.arc(w * 0.5, h * 0.12, w * 0.09, 0, Math.PI * 2); g.fill();
-}
-
-function drawRock(g, w, h) {
-  g.clearRect(0, 0, w, h);
-  g.fillStyle = '#2a2438';
-  g.beginPath(); g.moveTo(w * 0.1, h); g.lineTo(w * 0.3, h * 0.25); g.lineTo(w * 0.6, h * 0.05);
-  g.lineTo(w * 0.9, h * 0.4); g.lineTo(w * 0.85, h); g.closePath(); g.fill();
-  g.strokeStyle = '#7df9ff'; g.lineWidth = 2; g.stroke();
-}
-
-function drawLava(g, w, h) {
-  g.clearRect(0, 0, w, h);
-  const grad = g.createRadialGradient(w / 2, h * 0.7, 4, w / 2, h * 0.7, w * 0.5);
-  grad.addColorStop(0, '#ffd319'); grad.addColorStop(0.5, '#ff5a1f'); grad.addColorStop(1, 'rgba(255,90,31,0)');
-  g.fillStyle = grad;
-  g.beginPath(); g.ellipse(w / 2, h * 0.7, w * 0.48, h * 0.3, 0, 0, Math.PI * 2); g.fill();
-}
-
-function drawCrane(g, w, h) {
-  g.clearRect(0, 0, w, h);
-  g.strokeStyle = '#ffd319'; g.lineWidth = w * 0.05;
-  g.beginPath(); g.moveTo(w * 0.3, h); g.lineTo(w * 0.3, h * 0.1); g.stroke();
-  g.beginPath(); g.moveTo(w * 0.3, h * 0.1); g.lineTo(w * 0.95, h * 0.28); g.stroke();
-  g.beginPath(); g.moveTo(w * 0.3, h * 0.1); g.lineTo(w * 0.05, h * 0.35); g.stroke();
-  g.strokeStyle = '#ff2e88'; g.lineWidth = 2;
-  g.beginPath(); g.moveTo(w * 0.8, h * 0.24); g.lineTo(w * 0.8, h * 0.55); g.stroke();
-  g.fillStyle = '#00e5ff'; g.fillRect(w * 0.72, h * 0.55, w * 0.16, h * 0.16);
-}
-
-function drawPillar(g, w, h) {
-  g.clearRect(0, 0, w, h);
-  g.fillStyle = '#1c2450';
-  g.fillRect(w * 0.36, 0, w * 0.28, h);
-  g.strokeStyle = '#7df9ff'; g.lineWidth = 2;
-  g.strokeRect(w * 0.36, 0, w * 0.28, h);
-  g.fillStyle = '#b45cff';
-  for (let y = 8; y < h; y += 18) g.fillRect(w * 0.4, y, w * 0.2, 4);
-}
-
-// Rear-view car sprite, drawn procedurally. `boss` adds a dark aura + spikes.
-export function makeCarSprite(color, underglow, boss) {
-  const w = boss ? 300 : 220, h = boss ? 150 : 120;
-  const c = mkCanvas(w, h);
-  const g = c.getContext('2d');
-  const cx = w / 2;
-  if (boss) {
-    g.fillStyle = 'rgba(138,43,226,0.35)';
-    g.beginPath(); g.ellipse(cx, h * 0.55, w * 0.48, h * 0.48, 0, 0, Math.PI * 2); g.fill();
-  }
-  // underglow
-  g.fillStyle = underglow; g.globalAlpha = 0.55;
-  g.beginPath(); g.ellipse(cx, h * 0.92, w * 0.42, h * 0.07, 0, 0, Math.PI * 2); g.fill();
-  g.globalAlpha = 1;
-  // wheels
-  g.fillStyle = '#0a0a0e';
-  g.fillRect(w * 0.08, h * 0.55, w * 0.1, h * 0.32);
-  g.fillRect(w * 0.82, h * 0.55, w * 0.1, h * 0.32);
-  // body
-  const grad = g.createLinearGradient(0, h * 0.2, 0, h * 0.95);
-  grad.addColorStop(0, color); grad.addColorStop(1, '#101018');
-  g.fillStyle = grad;
-  g.beginPath();
-  g.moveTo(w * 0.16, h * 0.9); g.lineTo(w * 0.2, h * 0.5); g.lineTo(w * 0.3, h * 0.32);
-  g.lineTo(w * 0.7, h * 0.32); g.lineTo(w * 0.8, h * 0.5); g.lineTo(w * 0.84, h * 0.9);
-  g.closePath(); g.fill();
-  // cabin / rear window
-  g.fillStyle = 'rgba(10,20,40,0.92)';
-  g.beginPath(); g.moveTo(w * 0.32, h * 0.36); g.lineTo(w * 0.68, h * 0.36);
-  g.lineTo(w * 0.74, h * 0.55); g.lineTo(w * 0.26, h * 0.55); g.closePath(); g.fill();
-  g.strokeStyle = underglow; g.lineWidth = 2; g.stroke();
-  // spoiler
-  g.fillStyle = '#0d0d14';
-  g.fillRect(w * 0.14, h * 0.3, w * 0.72, h * 0.06);
-  g.fillStyle = underglow; g.fillRect(w * 0.14, h * 0.3, w * 0.72, h * 0.015);
-  // taillights
-  g.fillStyle = '#ff2e3d';
-  g.fillRect(w * 0.22, h * 0.62, w * 0.18, h * 0.06);
-  g.fillRect(w * 0.6, h * 0.62, w * 0.18, h * 0.06);
-  // exhausts
-  g.fillStyle = '#c0c0d0';
-  g.fillRect(w * 0.4, h * 0.9, w * 0.06, h * 0.05);
-  g.fillRect(w * 0.54, h * 0.9, w * 0.06, h * 0.05);
-  if (boss) {
-    g.strokeStyle = '#ff2e88'; g.lineWidth = 3;
-    for (let i = 0; i < 5; i++) {
-      const x = w * (0.2 + i * 0.15);
-      g.beginPath(); g.moveTo(x, h * 0.28); g.lineTo(x + w * 0.05, h * 0.12); g.stroke();
+    // Camera.
+    const fovBase = 62;
+    const fov = fovBase + (state.fovKick || 0) + (player.boosting ? 8 : 0);
+    const aspect = canvas.width / canvas.height;
+    const proj = m4Perspective((fov * Math.PI) / 180, aspect, 0.5, 4000);
+    let eye, center;
+    if (state.cameraMode === 'hood') {
+      eye = [ppos[0] + forward[0] * 1.5, ppos[1] + 1.7, ppos[2] + forward[2] * 1.5];
+      center = [ppos[0] + forward[0] * 40, ppos[1] + 0.5, ppos[2] + forward[2] * 40];
+    } else if (state.cameraMode === 'high') {
+      eye = [ppos[0] - forward[0] * 20, ppos[1] + 13, ppos[2] - forward[2] * 20];
+      center = [ppos[0] + forward[0] * 10, ppos[1], ppos[2] + forward[2] * 10];
+    } else {
+      eye = [ppos[0] - forward[0] * 11.5, ppos[1] + 4.4, ppos[2] - forward[2] * 11.5];
+      center = [ppos[0] + forward[0] * 14, ppos[1] + 1.0, ppos[2] + forward[2] * 14];
     }
-  }
-  return c;
-}
-
-// ---------------------------------------------------------- the renderer
-export function createRenderer(canvas) {
-  const ctx = canvas.getContext('2d');
-  const W = canvas.width, H = canvas.height;
-  const sprites = {};
-  const carSprites = new Map();
-
-  function sprite(kind) {
-    if (sprites[kind]) return sprites[kind];
-    const c = mkCanvas(160, 200);
-    const g = c.getContext('2d');
-    if (kind === 'palm') drawPalm(g, 160, 200, '#ff2e88');
-    else if (kind === 'pine') drawPine(g, 160, 200);
-    else if (kind === 'building') drawBuilding(g, 160, 200, '#00e5ff');
-    else if (kind === 'billboard') drawBillboard(g, 160, 200);
-    else if (kind === 'crystal') drawCrystal(g, 160, 200);
-    else if (kind === 'container') drawContainer(g, 160, 200, '#ff7a2a');
-    else if (kind === 'pylon') drawPylon(g, 160, 200);
-    else if (kind === 'rock') drawRock(g, 160, 200);
-    else if (kind === 'lava') drawLava(g, 160, 200);
-    else if (kind === 'crane') drawCrane(g, 160, 200);
-    else if (kind === 'pillar') drawPillar(g, 160, 200);
-    else drawRock(g, 160, 200);
-    sprites[kind] = c;
-    return c;
-  }
-
-  function carSprite(color, underglow, boss) {
-    const key = color + '|' + underglow + '|' + (boss ? 'b' : '');
-    if (!carSprites.has(key)) carSprites.set(key, makeCarSprite(color, underglow, boss));
-    return carSprites.get(key);
-  }
-
-  // Precomputed mountain ridges (two parallax layers).
-  function ridge(seed, points, base, amp) {
-    const rnd = (() => { let a = seed >>> 0; return () => { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; })();
-    const pts = [];
-    for (let i = 0; i <= points; i++) pts.push(base + rnd() * amp);
-    return pts;
-  }
-  const ridgeFar = ridge(11, 24, 0.42, 0.12);
-  const ridgeNear = ridge(23, 18, 0.5, 0.16);
-
-  function project(p, cameraX, cameraY, cameraZ, cameraDepth) {
-    const cx = p.x - cameraX;
-    const cy = p.y - cameraY;
-    const cz = p.z - cameraZ;
-    const scale = cameraDepth / Math.max(1, cz);
-    return {
-      x: Math.round(W / 2 + scale * cx * W / 2),
-      y: Math.round(H / 2 - scale * cy * H / 2),
-      w: Math.round(scale * ROAD_HALF * W / 2),
-      scale,
-      clip: H,
-    };
-  }
-
-  function polygon(x1, y1, x2, y2, x3, y3, x4, y4, color) {
-    ctx.fillStyle = color;
-    ctx.beginPath();
-    ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.lineTo(x3, y3); ctx.lineTo(x4, y4);
-    ctx.closePath(); ctx.fill();
-  }
-
-  function drawSky(theme, time, sunX) {
-    const grad = ctx.createLinearGradient(0, 0, 0, H * 0.62);
-    theme.sky.forEach((c, i) => grad.addColorStop(i / (theme.sky.length - 1), c));
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, W, H * 0.62);
-    // stars
-    ctx.fillStyle = 'rgba(255,255,255,0.7)';
-    for (let i = 0; i < 60; i++) {
-      const sx = ((i * 137.5) % W), sy = ((i * 89.3) % (H * 0.25));
-      const tw = 0.4 + 0.6 * Math.abs(Math.sin(time * 0.001 + i));
-      ctx.globalAlpha = tw * 0.8;
-      ctx.fillRect(sx, sy, 2, 2);
+    if (state.shake) {
+      const s = state.shake;
+      eye[0] += (Math.random() - 0.5) * s * 0.3;
+      eye[1] += (Math.random() - 0.5) * s * 0.2;
+      eye[2] += (Math.random() - 0.5) * s * 0.3;
     }
-    ctx.globalAlpha = 1;
-    // retro sun with horizontal slats
-    const sunR = H * 0.17;
-    const sunCx = W * sunX, sunCy = H * theme.sunY;
-    const sg = ctx.createRadialGradient(sunCx, sunCy, sunR * 0.1, sunCx, sunCy, sunR);
-    sg.addColorStop(0, theme.sun[0]); sg.addColorStop(1, theme.sun[1]);
-    ctx.fillStyle = sg;
-    ctx.beginPath(); ctx.arc(sunCx, sunCy, sunR, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = theme.sky[0];
-    let sy = sunCy + sunR * 0.1;
-    let gap = 2;
-    while (sy < sunCy + sunR) {
-      ctx.fillRect(sunCx - sunR - 2, sy, sunR * 2 + 4, gap);
-      sy += gap + 7; gap += 2;
-    }
-    // glow halo
-    const halo = ctx.createRadialGradient(sunCx, sunCy, sunR * 0.8, sunCx, sunCy, sunR * 2.4);
-    halo.addColorStop(0, 'rgba(255,41,117,0.22)'); halo.addColorStop(1, 'rgba(255,41,117,0)');
-    ctx.fillStyle = halo;
-    ctx.beginPath(); ctx.arc(sunCx, sunCy, sunR * 2.4, 0, Math.PI * 2); ctx.fill();
-  }
+    const view = m4LookAt(eye, center, up);
+    const vp = m4Multiply(proj, view);
 
-  function drawRidge(pts, color, parallax, baseY) {
-    ctx.fillStyle = color;
-    ctx.beginPath();
-    ctx.moveTo(0, H * baseY);
-    const step = W / (pts.length - 1);
-    for (let i = 0; i < pts.length; i++) {
-      const px = i * step - (parallax % step);
-      ctx.lineTo(px, H * pts[i]);
-    }
-    ctx.lineTo(W + step, H * baseY);
-    ctx.lineTo(W, H * baseY);
-    ctx.closePath(); ctx.fill();
-    // neon edge
-    ctx.strokeStyle = 'rgba(0,229,255,0.35)'; ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    for (let i = 0; i < pts.length; i++) {
-      const px = i * step - (parallax % step);
-      if (i === 0) ctx.moveTo(px, H * pts[i]); else ctx.lineTo(px, H * pts[i]);
-    }
-    ctx.stroke();
-  }
+    gl.fogColor = th.fog;
+    gl.fogRange = [th.fogNear, th.fogFar];
+    gl.lightDir = v3Norm([0.4, 0.85, 0.35]);
+    gl.beginFrame(vp, [th.fog[0] * 0.6, th.fog[1] * 0.6, th.fog[2] * 0.6]);
 
-  function drawRoadSegment(x1, y1, w1, x2, y2, w2, seg, theme, fogA) {
-    // ground
-    ctx.fillStyle = theme.ground;
-    ctx.fillRect(0, y2, W, y1 - y2);
-    // rumble strips
-    const r1 = w1 * 1.22, r2 = w2 * 1.22;
-    polygon(x1 - r1, y1, x1 - w1, y1, x2 - w2, y2, x2 - r2, y2, seg.dark ? theme.rumbleA : theme.rumbleB);
-    polygon(x1 + w1, y1, x1 + r1, y1, x2 + r2, y2, x2 + w2, y2, seg.dark ? theme.rumbleA : theme.rumbleB);
-    // road
-    polygon(x1 - w1, y1, x1 + w1, y1, x2 + w2, y2, x2 - w2, y2, seg.dark ? theme.roadA : theme.roadB);
-    // lane markers
-    if (!seg.dark) {
-      const lw1 = w1 * 0.02, lw2 = w2 * 0.02;
-      polygon(x1 - lw1, y1, x1 + lw1, y1, x2 + lw2, y2, x2 - lw2, y2, theme.lane);
-    }
-    // guardrail glow line at the road edge
-    ctx.strokeStyle = theme.guardrail; ctx.globalAlpha = 0.5; ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.moveTo(x1 - w1, y1); ctx.lineTo(x2 - w2, y2); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(x1 + w1, y1); ctx.lineTo(x2 + w2, y2); ctx.stroke();
-    ctx.globalAlpha = 1;
-    // fog wash
-    if (fogA > 0.01) {
-      ctx.fillStyle = theme.fog;
-      ctx.globalAlpha = fogA;
-      ctx.fillRect(0, y2, W, y1 - y2);
-      ctx.globalAlpha = 1;
+    // --- sky dome + sun (fog off, drawn first, depth write off)
+    gl.fogOn = 0;
+    gl.gl.depthMask(false);
+    const skyModel = m4Model(eye[0], eye[1] - 30, eye[2], 0);
+    gl.drawMesh(skyMesh, skyModel);
+    // Sun billboard: face the camera. The sun sits just ahead-right of the
+    // chase view (arcade sunset trick) so it is always in frame.
+    const sunAz = yaw + 0.4, sunEl = 0.32;
+    const sunDir = [Math.sin(sunAz) * Math.cos(sunEl), Math.sin(sunEl), Math.cos(sunAz) * Math.cos(sunEl)];
+    const sunPos = [eye[0] + sunDir[0] * 1250, eye[1] + sunDir[1] * 1250, eye[2] + sunDir[2] * 1250];
+    const sunYaw = Math.atan2(eye[0] - sunPos[0], eye[2] - sunPos[2]);
+    const sunModel = m4Model(sunPos[0], sunPos[1], sunPos[2], sunYaw);
+    gl.drawMesh(sunMesh, sunModel);
+    // Retro slats across the sun (same billboard).
+    gl.drawMesh(sunLinesMesh, sunModel);
+    gl.gl.depthMask(true);
+    gl.fogOn = 1;
+
+    // --- static world
+    for (const item of staticMeshes) gl.drawMesh(item.mesh, item.model);
+
+    // --- cars (rivals first, player last so it draws on top)
+    for (const r of state.rivals) drawCar(r, state.time);
+    drawCar(player, state.time, true);
+
+    // --- particles (world space points)
+    if (state.particles && state.particles.length) {
+      const arr = new Float32Array(state.particles.length * 8);
+      state.particles.forEach((p, i) => {
+        arr[i * 8] = p.x; arr[i * 8 + 1] = p.y; arr[i * 8 + 2] = p.z;
+        arr[i * 8 + 3] = p.size; arr[i * 8 + 4] = p.r; arr[i * 8 + 5] = p.g;
+        arr[i * 8 + 6] = p.b; arr[i * 8 + 7] = p.a;
+      });
+      gl.drawPoints(arr);
     }
   }
 
-  function drawSpriteImage(img, sx, sy, sw, sh, clipY) {
-    if (sy - sh >= clipY || sy <= 0) return;
-    ctx.drawImage(img, sx - sw / 2, sy - sh, sw, sh);
-  }
-
-  function drawShadow(sx, sy, sw) {
-    ctx.fillStyle = 'rgba(0,0,0,0.45)';
-    ctx.beginPath(); ctx.ellipse(sx, sy, sw * 0.42, sw * 0.07, 0, 0, Math.PI * 2); ctx.fill();
+  function drawCar(car, timeMs, isPlayer = false) {
+    const sm = spline.at(car.s);
+    const spinYaw = car.spinT > 0 ? (car.spinYaw || 0) : 0;
+    const yaw = spline.yawAt(car.s) + car.yaw + spinYaw;
+    const pos = spline.pointAt(car.s, car.d, car.y);
+    const bank = sm.bank;
+    let model = m4Model(pos[0], pos[1], pos[2], yaw);
+    // Roll with the road banking (rotation about the car's forward axis).
+    model = m4Multiply(model, m4RotateZ(bank));
+    const mesh = getCarMesh(car.def || CARS[0], car.color, car.underglow, !!car.boss);
+    gl.drawMesh(mesh, model);
+    // Shadow blob on the road.
+    const shScale = Math.max(0.4, 1 - car.y * 0.06);
+    const sh = m4Model(pos[0], sm.pos[1] + 0.08, pos[2], yaw);
+    const sc = m4Identity();
+    sc[0] = shScale; sc[10] = shScale;
+    gl.drawMesh(shadowMesh, m4Multiply(sh, sc));
+    // Exhaust flames when boosting (blue) or drifting (orange).
+    if (car.boosting || car.drifting) {
+      const flick = 0.8 + Math.sin(timeMs * 0.05) * 0.25;
+      const fl = car.boosting ? (car.nosLevel >= 3 ? 1.6 : 1.1) : 0.7;
+      const flameScale = fl * flick;
+      const fModel = m4Multiply(model, m4Model(0, 0, 0, 0, 0, 0, flameScale, flameScale, flameScale));
+      gl.drawMesh(flameMesh, fModel);
+    }
+    void isPlayer;
   }
 
   return {
-    canvas, ctx, W, H,
-    carSprite,
-    sprite,
-
-    // state: { track, player, rivals, particles, time, cameraMode,
-    //          fovKick, shake, quality, playerColor, underglow, boss }
-    render(state) {
-      const track = state.track;
-      const theme = track.theme;
-      const segs = track.segments;
-      const total = segs.length;
-      const player = state.player;
-      const drawDistance = state.quality === 'low' ? 110 : state.quality === 'high' ? 190 : 160;
-
-      const fov = 100 + (state.fovKick || 0);
-      const cameraDepth = 1 / Math.tan(((fov / 2) * Math.PI) / 180);
-      const cameraHeight = state.cameraMode === 'high' ? 2600 : 1150;
-      const playerZ = cameraHeight * cameraDepth;
-      // Position wraps: segment z values live in [0, length), so the camera
-      // must use the lap-relative position or the road vanishes past lap 1.
-      const position = player.z % track.length;
-      const baseIndex = Math.floor(position / SEG_LEN) % total;
-      const basePercent = (position % SEG_LEN) / SEG_LEN;
-      const playerSegment = segs[baseIndex];
-      const playerY = playerSegment.y1 + (playerSegment.y2 - playerSegment.y1) * basePercent;
-      const playerX = player.x * ROAD_HALF;
-
-      const shakeX = state.shake ? (Math.random() - 0.5) * state.shake : 0;
-      const shakeY = state.shake ? (Math.random() - 0.5) * state.shake * 0.5 : 0;
-
-      // --- sky, sun, mountains (parallax from accumulated curve) ---
-      const sunX = 0.5 + Math.max(-0.25, Math.min(0.25, -playerSegment.curve * 0.03));
-      ctx.save();
-      ctx.translate(shakeX, shakeY);
-      drawSky(theme, state.time, sunX);
-      const skyPar = playerSegment.curve * 30 + (position * 0.00002 % 1) * 0;
-      drawRidge(ridgeFar, theme.mountains[0], skyPar * 0.4 + 40, 0.62);
-      drawRidge(ridgeNear, theme.mountains[1], skyPar * 0.9 + 90, 0.62);
-
-      // --- road + sprites, back to front ---
-      let x = 0;
-      let dx = -(playerSegment.curve * basePercent);
-      let maxY = H;
-      const rendered = [];
-      for (let n = 0; n < drawDistance; n++) {
-        const seg = segs[(baseIndex + n) % total];
-        const looped = seg.index < baseIndex;
-        // Camera sits playerZ BEHIND the player (classic OutRun projection):
-        // without the -playerZ the nearest segments project thousands of
-        // pixels below the screen and the road is invisible.
-        const camZ = position - playerZ - (looped ? track.length : 0);
-        const p1 = project({ x: 0, y: seg.y1, z: seg.z1 }, playerX - x, playerY + cameraHeight, camZ, cameraDepth);
-        const p2 = project({ x: 0, y: seg.y2, z: seg.z2 }, playerX - x - dx, playerY + cameraHeight, camZ, cameraDepth);
-        x += dx; dx += seg.curve;
-        seg.clip = maxY;
-        seg.p1 = p1; seg.p2 = p2;
-        if (p1.y >= maxY || p2.y >= p1.y || p2.y >= maxY) continue;
-        const fogA = Math.min(0.85, (n / drawDistance) * 0.9);
-        drawRoadSegment(p1.x, p1.y, p1.w, p2.x, p2.y, p2.w, seg, theme, fogA);
-        // fork: second strip beside the main road
-        if (seg.fork) {
-          const fx1 = p1.x + p1.w * 2.1, fx2 = p2.x + p2.w * 2.1;
-          polygon(fx1 - p1.w * 0.45, p1.y, fx1 + p1.w * 0.45, p1.y, fx2 + p2.w * 0.45, p2.y, fx2 - p2.w * 0.45, p2.y, seg.dark ? theme.roadA : theme.roadB);
-        }
-        // tunnel arch: sparse elliptical portals, far segments only — a
-        // semicircle on every segment stacks into a rainbow fan across the sky.
-        if (seg.tunnel && n > 8 && n % 6 === 0 && p1.w < W * 0.18) {
-          ctx.strokeStyle = 'rgba(0,229,255,0.7)'; ctx.lineWidth = Math.max(2, p1.w * 0.03);
-          ctx.beginPath(); ctx.ellipse(p1.x, p1.y, p1.w * 1.1, p1.w * 0.65, 0, Math.PI, 0); ctx.stroke();
-        }
-        // items on this segment
-        for (const it of seg.items) {
-          const ix = p1.x + it.offset * p1.w;
-          const iy = p1.y;
-          const s = Math.max(4, p1.w * 0.12);
-          if (it.type === 'boost') {
-            ctx.fillStyle = '#00e5ff';
-            ctx.beginPath(); ctx.moveTo(ix, iy - s * 1.6); ctx.lineTo(ix + s, iy); ctx.lineTo(ix, iy + s * 0.4); ctx.lineTo(ix - s, iy); ctx.closePath(); ctx.fill();
-          } else if (it.type === 'nitro') {
-            ctx.fillStyle = '#2975ff';
-            ctx.fillRect(ix - s * 0.4, iy - s * 1.4, s * 0.8, s * 1.4);
-            ctx.fillStyle = '#7df9ff'; ctx.fillRect(ix - s * 0.25, iy - s * 1.1, s * 0.5, s * 0.8);
-          } else if (it.type === 'oil') {
-            ctx.fillStyle = 'rgba(10,10,16,0.85)';
-            ctx.beginPath(); ctx.ellipse(ix, iy - 2, s * 1.3, s * 0.4, 0, 0, Math.PI * 2); ctx.fill();
-            ctx.strokeStyle = 'rgba(255,41,136,0.6)'; ctx.lineWidth = 1; ctx.stroke();
-          } else if (it.type === 'ramp') {
-            ctx.fillStyle = '#ffd319';
-            ctx.beginPath(); ctx.moveTo(ix - s, iy); ctx.lineTo(ix, iy - s * 1.4); ctx.lineTo(ix + s, iy); ctx.closePath(); ctx.fill();
-          } else if (it.type === 'emp') {
-            const on = Math.floor(state.time / 450) % 2 === 0;
-            if (on) {
-              ctx.strokeStyle = '#ff2e3d'; ctx.lineWidth = Math.max(2, s * 0.16);
-              ctx.beginPath(); ctx.moveTo(ix - p1.w, iy - s * 2.2); ctx.lineTo(ix + p1.w, iy - s * 2.2); ctx.stroke();
-              ctx.fillStyle = 'rgba(255,46,61,0.25)';
-              ctx.fillRect(ix - p1.w, iy - s * 2.2, p1.w * 2, s * 0.5);
-            } else {
-              ctx.strokeStyle = 'rgba(255,46,61,0.35)'; ctx.lineWidth = 1;
-              ctx.setLineDash([6, 8]);
-              ctx.beginPath(); ctx.moveTo(ix - p1.w, iy - s * 2.2); ctx.lineTo(ix + p1.w, iy - s * 2.2); ctx.stroke();
-              ctx.setLineDash([]);
-            }
-          }
-        }
-        maxY = p1.y;
-        rendered.push(seg);
-      }
-
-      // --- roadside sprites + cars, front to back ---
-      for (let i = rendered.length - 1; i >= 0; i--) {
-        const seg = rendered[i];
-        const p1 = seg.p1;
-        // Skip roadside sprites on the nearest segments: at that depth a
-        // sprite is hundreds of pixels wide and would cover the screen.
-        if (p1.y > H * 0.92) continue;
-        for (const sp of seg.sprites) {
-          const img = sprite(sp.kind);
-          const sw = p1.w * 0.45 * sp.scale;
-          const sh = sw * 1.25;
-          const sx = p1.x + sp.offset * p1.w;
-          drawSpriteImage(img, sx, p1.y, sw, sh, seg.clip);
-        }
-      }
-      // rival cars (projected)
-      const cars = [];
-      for (const r of state.rivals || []) {
-        if (r.finished) continue;
-        const rel = (r.z - position + track.length * 2) % track.length;
-        if (rel > drawDistance * SEG_LEN || rel < 0) continue;
-        const segIdx = Math.floor(r.z / SEG_LEN) % total;
-        const seg = segs[segIdx];
-        if (!seg.p1) continue;
-        const scale = seg.p1.scale;
-        const sx = seg.p1.x + r.x * seg.p1.w;
-        const sy = seg.p1.y;
-        const sw = Math.max(8, seg.p1.w * 0.62);
-        cars.push({ sx, sy, sw, car: r, seg });
-      }
-      cars.sort((a, b) => a.sy - b.sy); // far first, near last (painter's)
-      for (const c of cars) {
-        drawShadow(c.sx, c.sy, c.sw);
-        const img = carSprite(c.car.color, c.car.underglow || '#00e5ff', c.car.boss);
-        const sh = c.sw * (img.height / img.width);
-        ctx.drawImage(img, c.sx - c.sw / 2, c.sy - sh, c.sw, sh);
-      }
-
-      // --- particles (world dust/embers, projected) ---
-      for (const p of state.particles || []) {
-        if (p.screen) continue;
-        const rel = (p.z - position + track.length * 2) % track.length;
-        if (rel > drawDistance * SEG_LEN) continue;
-        const segIdx = Math.floor(p.z / SEG_LEN) % total;
-        const seg = segs[segIdx];
-        if (!seg.p1) continue;
-        const sx = seg.p1.x + p.x * seg.p1.w;
-        const sy = seg.p1.y - p.y * seg.p1.scale * H * 0.1;
-        ctx.globalAlpha = Math.max(0, p.life);
-        ctx.fillStyle = p.color;
-        ctx.fillRect(sx, sy, Math.max(2, seg.p1.w * 0.02 * p.size), Math.max(2, seg.p1.w * 0.02 * p.size));
-        ctx.globalAlpha = 1;
-      }
-
-      // --- player car (fixed chase view, bottom center) ---
-      const pc = state.playerCar;
-      const pw = state.cameraMode === 'high' ? W * 0.17 : W * 0.24;
-      const ph = pw * 0.55;
-      const px = W / 2 + (player.x * 30) + (state.steerVis || 0) * 14;
-      const py = H * 0.94;
-      drawShadow(px, py + 4, pw);
-      const pimg = carSprite(pc.color, state.underglow || '#00e5ff', false);
-      ctx.save();
-      ctx.translate(px, py - ph);
-      ctx.rotate((state.steerVis || 0) * 0.06 + (player.drifting ? player.driftDir * 0.1 : 0));
-      // NOS flames: drawn first (behind the car), trailing from the exhausts.
-      if (player.boosting) {
-        ctx.fillStyle = 'rgba(0,180,255,0.85)';
-        ctx.beginPath();
-        ctx.moveTo(-pw * 0.14, ph * 0.88);
-        ctx.lineTo(-pw * 0.1, ph * 1.28 + Math.random() * 10);
-        ctx.lineTo(-pw * 0.05, ph * 0.88);
-        ctx.closePath(); ctx.fill();
-        ctx.beginPath();
-        ctx.moveTo(pw * 0.05, ph * 0.88);
-        ctx.lineTo(pw * 0.1, ph * 1.28 + Math.random() * 10);
-        ctx.lineTo(pw * 0.14, ph * 0.88);
-        ctx.closePath(); ctx.fill();
-      }
-      ctx.drawImage(pimg, -pw / 2, 0, pw, ph);
-      ctx.restore();
-
-      // --- screen-space particles: smoke, sparks, speed lines ---
-      for (const p of state.particles || []) {
-        if (!p.screen) continue;
-        ctx.globalAlpha = Math.max(0, Math.min(1, p.life));
-        ctx.fillStyle = p.color;
-        ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2); ctx.fill();
-        ctx.globalAlpha = 1;
-      }
-      if (player.boosting || state.speed01 > 0.92) {
-        ctx.strokeStyle = 'rgba(255,255,255,0.5)'; ctx.lineWidth = 2;
-        const n = 10;
-        for (let i = 0; i < n; i++) {
-          const edge = i % 2 === 0;
-          const y = (i * 97 + state.time * 0.9) % H;
-          const x0 = edge ? 0 : W;
-          const len = 30 + state.speed01 * 90;
-          ctx.beginPath(); ctx.moveTo(x0, y); ctx.lineTo(edge ? len : W - len, y + 8); ctx.stroke();
-        }
-      }
-      ctx.restore();
+    render,
+    setTrack(tr) {
+      buildTrackMeshes(tr);
+      return { spline, helpers, theme };
     },
+    getSpline() { return spline; },
+    getHelpers() { return helpers; },
+    getTheme() { return theme; },
+    gl,
   };
 }

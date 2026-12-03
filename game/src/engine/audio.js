@@ -1,22 +1,26 @@
-// Procedural WebAudio synthesizer for Neon Velocity — Ultimate Edition.
+// Procedural WebAudio synthesizer for Neon Velocity (real-3D edition).
 // No audio files: every sound is synthesized (oscillators + filtered noise).
-// The bassline sequencer is a synthwave loop whose tempo rises on the
-// final lap. All methods are safe to call before user interaction — the
-// AudioContext is created lazily on the first input event.
+// Three radio stations (Forza-style) play procedural synthwave loops; the
+// tempo rises on the final lap. All methods are safe to call before user
+// interaction — the AudioContext is created lazily on the first input event.
+
+import { RADIO } from '../data/cars.js';
+
+const MINOR = [0, 2, 3, 5, 7, 8, 10];
+const MAJOR = [0, 2, 4, 5, 7, 9, 11];
 
 export function createAudio() {
   let ctx = null;
   let master = null, sfx = null, musicBus = null;
   let engineOsc1 = null, engineOsc2 = null, engineGain = null, engineFilter = null;
   let skidSrc = null, skidGain = null, skidFilter = null;
-  let musicTimer = null, musicStep = 0, musicTempo = 112;
+  let musicTimer = null, musicStep = 0;
   let muted = false;
   let volumes = { master: 0.8, sfx: 0.9, music: 0.55 };
+  let station = 0;
+  let finalLap = false;
 
-  // A minor-key synthwave bassline (Hz): A1 C2 E2 G1 A1 C2 D2 E2 ...
-  const BASSLINE = [55, 65.41, 82.41, 49, 55, 65.41, 73.42, 82.41,
-    55, 65.41, 82.41, 98, 110, 98, 82.41, 73.42];
-  const ARP = [220, 261.63, 329.63, 392, 329.63, 261.63];
+  function stationDef() { return RADIO[station]; }
 
   function ensure() {
     if (ctx) return true;
@@ -78,30 +82,46 @@ export function createAudio() {
     src.start(t);
   }
 
+  function noteFreq(root, scale, degree, octave) {
+    const semis = scale[((degree % scale.length) + scale.length) % scale.length]
+      + 12 * (octave + Math.floor(degree / scale.length));
+    return root * Math.pow(2, semis / 12);
+  }
+
   function startMusic() {
     if (musicTimer || !ctx) return;
-    const stepDur = () => 60 / musicTempo / 2; // 8th notes
     const tick = () => {
-      if (!ctx || muted) { musicTimer = setTimeout(tick, 120); return; }
+      if (!ctx) { musicTimer = setTimeout(tick, 120); return; }
+      if (muted) { musicTimer = setTimeout(tick, 120); return; }
+      const st = stationDef();
+      const bpm = st.bpm * (finalLap ? 1.18 : 1);
+      const stepDur = 60 / bpm / 2; // 8th notes
       const t = ctx.currentTime;
-      const bass = BASSLINE[musicStep % BASSLINE.length];
-      // Bass note.
+      const scale = st.minor ? MINOR : MAJOR;
+      // Bass: root pattern with a driving octave jump.
+      const bassDeg = [0, 0, 3, 0, 4, 0, 3, 5][musicStep % 8];
+      const bass = noteFreq(st.root, scale, bassDeg, 0);
       const o = ctx.createOscillator(); const g = ctx.createGain(); const f = ctx.createBiquadFilter();
-      o.type = 'sawtooth'; o.frequency.value = bass;
+      o.type = st.wave; o.frequency.value = bass;
       f.type = 'lowpass'; f.frequency.value = 320;
-      g.gain.setValueAtTime(0.16, t); g.gain.exponentialRampToValueAtTime(0.001, t + stepDur() * 0.95);
+      g.gain.setValueAtTime(0.16, t); g.gain.exponentialRampToValueAtTime(0.001, t + stepDur * 0.95);
       o.connect(f); f.connect(g); g.connect(musicBus);
       o.start(t); o.stop(t + stepDur());
-      // Sparkle arp every other step.
+      // Sparkle arp every other step, higher on the faster station.
       if (musicStep % 2 === 0) {
         const a = ctx.createOscillator(); const ag = ctx.createGain();
-        a.type = 'triangle'; a.frequency.value = ARP[(musicStep / 2 | 0) % ARP.length] * 2;
-        ag.gain.setValueAtTime(0.05, t); ag.gain.exponentialRampToValueAtTime(0.001, t + stepDur() * 0.9);
+        a.type = 'triangle';
+        a.frequency.value = noteFreq(st.root, scale, [0, 2, 4, 6, 4, 2][(musicStep / 2 | 0) % 6], 3);
+        ag.gain.setValueAtTime(0.05, t); ag.gain.exponentialRampToValueAtTime(0.001, t + stepDur * 0.9);
         a.connect(ag); ag.connect(musicBus);
         a.start(t); a.stop(t + stepDur());
       }
+      // Hat tick on the off-beat for the fast station.
+      if (station === 1 && musicStep % 2 === 1) {
+        noiseBurst(0.03, 6000, 0.05, 'highpass');
+      }
       musicStep++;
-      musicTimer = setTimeout(tick, stepDur() * 1000);
+      musicTimer = setTimeout(tick, stepDur * 1000);
     };
     tick();
   }
@@ -121,7 +141,11 @@ export function createAudio() {
       if (musicBus) musicBus.gain.value = volumes.music;
     },
     getVolumes() { return { ...volumes }; },
-    // rpm 0..1, speed01 0..1, drifting bool, offroad bool.
+    station() { return station; },
+    stationName() { return stationDef().name; },
+    setStation(i) { station = ((i % RADIO.length) + RADIO.length) % RADIO.length; musicStep = 0; },
+    cycleStation() { this.setStation(station + 1); return stationDef().name; },
+    // rpm 0..1, speed01 0..1, drifting bool, boosting bool.
     engine(rpm, speed01, drifting, boosting) {
       if (!ctx || muted) return;
       const t = ctx.currentTime;
@@ -140,16 +164,18 @@ export function createAudio() {
       skidGain.gain.setTargetAtTime(0, t, 0.1);
     },
     // Final lap: the bassline tempo rises.
-    setFinalLap(on) { musicTempo = on ? 132 : 112; },
-    countBeep(final) {
+    setFinalLap(on) { finalLap = on; },
+    countBeep(fin) {
       ensure();
-      blip(final ? 880 : 440, final ? 0.5 : 0.18, 'square', 0.22);
+      blip(fin ? 880 : 440, fin ? 0.5 : 0.18, 'square', 0.22);
     },
     pickup() { ensure(); blip(660, 0.12, 'sine', 0.25, 990); },
     boost() { ensure(); noiseBurst(0.5, 2400, 0.3, 'highpass'); blip(220, 0.4, 'sawtooth', 0.18, 880); },
     crash() { ensure(); noiseBurst(0.25, 300, 0.5); blip(90, 0.25, 'square', 0.3, 45); },
     scrape() { ensure(); noiseBurst(0.12, 1800, 0.12, 'bandpass'); },
     spin() { ensure(); blip(500, 0.6, 'sawtooth', 0.2, 120); },
+    takedown() { ensure(); blip(180, 0.5, 'sawtooth', 0.3, 720); noiseBurst(0.3, 2000, 0.35, 'bandpass'); },
+    rewind() { ensure(); blip(880, 0.5, 'sine', 0.2, 220); },
     click() { ensure(); blip(700, 0.06, 'square', 0.15); },
     win() {
       ensure();

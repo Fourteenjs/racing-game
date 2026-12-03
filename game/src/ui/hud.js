@@ -1,384 +1,272 @@
-// Canvas-drawn UI for Neon Velocity — Ultimate Edition: menus, garage,
-// settings, race HUD (position, lap, times, radar minimap, speedometer,
-// NOS bar), results and podium. Every draw function returns the list of
-// clickable buttons {id, x, y, w, h} for the game layer to hit-test.
-
-function btn(ctx, list, id, x, y, w, h, label, opts) {
-  const o = opts || {};
-  const hover = o.hover === id;
-  ctx.fillStyle = o.disabled ? '#2a2a3a' : hover ? '#ff2e88' : (o.accent ? '#ff2e88' : '#1c1c34');
-  ctx.strokeStyle = o.disabled ? '#444' : (o.accent ? '#ffd319' : '#00e5ff');
-  ctx.lineWidth = 2;
-  roundRect(ctx, x, y, w, h, 8);
-  ctx.fill(); ctx.stroke();
-  ctx.fillStyle = o.disabled ? '#777' : '#fff';
-  ctx.font = `bold ${o.font || 20}px monospace`;
-  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.fillText(label, x + w / 2, y + h / 2 + 1);
-  list.push({ id, x, y, w, h, disabled: !!o.disabled });
-}
-
-function roundRect(ctx, x, y, w, h, r) {
-  ctx.beginPath();
-  ctx.moveTo(x + r, y); ctx.lineTo(x + w - r, y); ctx.arcTo(x + w, y, x + w, y + r, r);
-  ctx.lineTo(x + w, y + h - r); ctx.arcTo(x + w, y + h, x + w - r, y + h, r);
-  ctx.lineTo(x + r, y + h); ctx.arcTo(x, y + h, x, y + h - r, r);
-  ctx.lineTo(x, y + r); ctx.arcTo(x, y, x + r, y, r);
-  ctx.closePath();
-}
-
-function panel(ctx, x, y, w, h) {
-  ctx.fillStyle = 'rgba(10,10,26,0.82)';
-  roundRect(ctx, x, y, w, h, 12); ctx.fill();
-  ctx.strokeStyle = 'rgba(0,229,255,0.6)'; ctx.lineWidth = 2; ctx.stroke();
-}
-
-function title(ctx, W, H, text, sub) {
-  ctx.fillStyle = '#ffd319';
-  ctx.font = `bold ${Math.floor(H * 0.075)}px monospace`;
-  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.shadowColor = '#ff2e88'; ctx.shadowBlur = 18;
-  ctx.fillText(text, W / 2, H * 0.14);
-  ctx.shadowBlur = 0;
-  if (sub) {
-    ctx.fillStyle = '#7df9ff';
-    ctx.font = `bold ${Math.floor(H * 0.03)}px monospace`;
-    ctx.fillText(sub, W / 2, H * 0.14 + H * 0.06);
-  }
-}
-
-function creditsLine(ctx, W, credits) {
-  ctx.fillStyle = '#ffd319';
-  ctx.font = 'bold 20px monospace';
-  ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
-  ctx.fillText(`CR ${credits.toLocaleString('en-US')}`, W - 24, 26);
-}
-
-// Minimap: integrate the curve into a winding offset (like the road's own
-// x accumulation) so the shape reads as a circuit, then normalize into the box.
-export function minimapPoints(track) {
-  const pts = [];
-  let mx = 0, dx = 0, my = 0;
-  for (const s of track.segments) { dx += s.curve; mx += dx; my += 1; pts.push({ x: mx, y: my }); }
-  let minX = Infinity, maxX = -Infinity;
-  for (const p of pts) { minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x); }
-  const spanX = Math.max(1, maxX - minX), spanY = my || 1;
-  return pts.map((p) => ({ x: (p.x - minX) / spanX, y: p.y / spanY }));
-}
-
-export const UI = {
-  drawTitle(ctx, W, H, profile) {
-    const list = [];
-    title(ctx, W, H, 'NEON VELOCITY', '— SUNSET GRAND PRIX · ULTIMATE EDITION —');
-    ctx.fillStyle = '#e8e8f0'; ctx.font = '16px monospace'; ctx.textAlign = 'center';
-    ctx.fillText('Out-drive 5 rivals across 6 tracks. Win credits, tune your car, beat THE SOVEREIGN.', W / 2, H * 0.26);
-    const bw = 300, bh = 52, bx = W / 2 - bw / 2;
-    let y = H * 0.36;
-    btn(ctx, list, 'champ', bx, y, bw, bh, 'CHAMPIONSHIP', { accent: true }); y += 66;
-    btn(ctx, list, 'single', bx, y, bw, bh, 'SINGLE RACE'); y += 66;
-    btn(ctx, list, 'garage', bx, y, bw, bh, 'GARAGE'); y += 66;
-    btn(ctx, list, 'settings', bx, y, bw, bh, 'SETTINGS'); y += 66;
-    ctx.fillStyle = '#7df9ff'; ctx.font = '15px monospace';
-    ctx.fillText(`Car: ${profile.carName}  ·  Credits: ${profile.credits.toLocaleString('en-US')} CR  ·  Wins: ${profile.wins}`, W / 2, y + 8);
-    ctx.fillStyle = '#888'; ctx.font = '13px monospace';
-    ctx.fillText('Keys: Arrows/WASD drive · Space NOS · C camera · M mute · R reset · P pause', W / 2, H - 22);
-    return list;
-  },
-
-  drawTrackSelect(ctx, W, H, tracks, unlocked) {
-    const list = [];
-    title(ctx, W, H, 'SELECT TRACK', '');
-    const bw = 420, bh = 52, bx = W / 2 - bw / 2;
-    let y = H * 0.26;
-    tracks.forEach((t, i) => {
-      const ok = unlocked[i];
-      btn(ctx, list, 'track:' + t.id, bx, y, bw, bh,
-        `${ok ? '' : '🔒 '}${i + 1}. ${t.name}  ·  ${'★'.repeat(t.difficulty)}${'☆'.repeat(5 - t.difficulty)}`,
-        { disabled: !ok, font: 18 });
-      y += 62;
-    });
-    btn(ctx, list, 'back', W / 2 - 110, y + 4, 220, 44, 'BACK');
-    return list;
-  },
-
-  drawCarSelect(ctx, W, H, cars, owned, credits, current) {
-    const list = [];
-    title(ctx, W, H, 'SELECT CAR', '');
-    creditsLine(ctx, W, credits);
-    const bw = 460, bh = 54, bx = W / 2 - bw / 2;
-    let y = H * 0.26;
-    cars.forEach((c) => {
-      const has = owned.includes(c.id);
-      const label = `${has ? '' : '🔒 '}${c.name}  ·  ${c.tag}  ·  ${has ? 'OWNED' : c.price + ' CR'}`;
-      btn(ctx, list, 'car:' + c.id, bx, y, bw, bh, label,
-        { disabled: !has && credits < c.price, accent: current === c.id, font: 17 });
-      y += 66;
-    });
-    btn(ctx, list, 'back', W / 2 - 110, y + 2, 220, 44, 'BACK');
-    return list;
-  },
-
-  drawGarage(ctx, W, H, g) {
-    // g: { credits, levels, upgrades, relics, equipped, colors, palette, carName }
-    // Compact layout that fits the 960x600 canvas: upgrades in one row of 4
-    // cards, relics 6x2, paint 3 rows, BACK at the bottom with no overlaps.
-    const list = [];
-    title(ctx, W, H, 'GARAGE — ' + g.carName, '');
-    creditsLine(ctx, W, g.credits);
-    ctx.fillStyle = '#e8e8f0'; ctx.font = 'bold 16px monospace'; ctx.textAlign = 'left';
-    ctx.fillText('UPGRADES (4 categories × 4 levels)', 60, 118);
-    g.upgrades.forEach((u, i) => {
-      const lv = g.levels[u.id] || 0;
-      const maxed = lv >= u.max;
-      const cost = maxed ? 0 : u.costs[lv];
-      const x = 60 + i * 220;
-      btn(ctx, list, 'up:' + u.id, x, 130, 200, 52,
-        maxed ? `${u.name} MAX` : `${u.name} Lv${lv} · ${cost} CR`,
-        { disabled: maxed || g.credits < cost, font: 13 });
-      ctx.fillStyle = 'rgba(255,255,255,0.15)';
-      ctx.fillRect(x, 188, 200, 5);
-      ctx.fillStyle = '#00e5ff';
-      ctx.fillRect(x, 188, 200 * (lv / u.max), 5);
-    });
-    ctx.fillStyle = '#e8e8f0'; ctx.font = 'bold 16px monospace';
-    ctx.fillText('RELICS — equip up to 3', 60, 222);
-    g.relics.forEach((r, i) => {
-      const has = g.equipped.includes(r.id);
-      const owned = g.ownedRelics.includes(r.id);
-      const x = 60 + (i % 6) * 145;
-      const yy = 236 + Math.floor(i / 6) * 40;
-      const label = `${has ? '✓ ' : ''}${r.name}${owned ? '' : ' · ' + r.cost}`;
-      btn(ctx, list, 'relic:' + r.id, x, yy, 135, 32, label,
-        { accent: has, disabled: !owned && g.credits < r.cost, font: 12 });
-    });
-    ctx.fillStyle = '#e8e8f0'; ctx.font = 'bold 16px monospace';
-    ctx.fillText('PAINT — body / underglow / exhaust', 60, 338);
-    ['body', 'underglow', 'flame'].forEach((slot, s) => {
-      const y = 352 + s * 38;
-      ctx.fillStyle = '#fff'; ctx.font = '15px monospace';
-      ctx.fillText(slot.toUpperCase() + ':', 60, y + 14);
-      g.palette.forEach((p, i) => {
-        const x = 180 + i * 42;
-        ctx.fillStyle = p.hex;
-        ctx.beginPath(); ctx.arc(x, y + 10, g.colors[slot] === p.id ? 15 : 11, 0, Math.PI * 2); ctx.fill();
-        ctx.strokeStyle = g.colors[slot] === p.id ? '#fff' : '#555'; ctx.lineWidth = 2; ctx.stroke();
-        list.push({ id: `paint:${slot}:${p.id}`, x: x - 16, y: y - 6, w: 32, h: 32 });
-      });
-    });
-    btn(ctx, list, 'back', W / 2 - 110, H - 64, 220, 44, 'BACK');
-    return list;
-  },
-
-  drawSettings(ctx, W, H, s) {
-    const list = [];
-    title(ctx, W, H, 'SETTINGS', '');
-    const bx = W / 2 - 260;
-    let y = H * 0.28;
-    ctx.fillStyle = '#fff'; ctx.font = 'bold 17px monospace'; ctx.textAlign = 'left';
-    ctx.fillText('AI DIFFICULTY', bx, y);
-    ['rookie', 'pro', 'ace'].forEach((d, i) => {
-      btn(ctx, list, 'diff:' + d, bx + 220 + i * 110, y - 18, 100, 34, d.toUpperCase(),
-        { accent: s.difficulty === d, font: 14 });
-    });
-    y += 56;
-    ctx.fillText('GRAPHICS QUALITY', bx, y);
-    ['low', 'medium', 'high'].forEach((q, i) => {
-      btn(ctx, list, 'quality:' + q, bx + 220 + i * 110, y - 18, 100, 34, q.toUpperCase(),
-        { accent: s.quality === q, font: 14 });
-    });
-    y += 56;
-    ctx.fillText('TRANSMISSION', bx, y);
-    ['auto', 'manual'].forEach((t, i) => {
-      btn(ctx, list, 'trans:' + t, bx + 220 + i * 110, y - 18, 100, 34, t.toUpperCase(),
-        { accent: s.transmission === t, font: 14 });
-    });
-    y += 56;
-    [['Master', 'master'], ['SFX', 'sfx'], ['Music', 'music']].forEach(([label, key]) => {
-      ctx.fillStyle = '#fff'; ctx.font = 'bold 17px monospace';
-      ctx.fillText(label.toUpperCase() + ' VOLUME', bx, y);
-      const v = s.volumes[key];
-      ctx.fillStyle = '#222'; roundRect(ctx, bx + 220, y - 12, 300, 14, 7); ctx.fill();
-      ctx.fillStyle = '#00e5ff'; roundRect(ctx, bx + 220, y - 12, 300 * v, 14, 7); ctx.fill();
-      list.push({ id: 'vol:' + key, x: bx + 220, y: y - 16, w: 300, h: 22 });
-      ctx.fillStyle = '#ffd319'; ctx.font = '14px monospace'; ctx.textAlign = 'left';
-      ctx.fillText(Math.round(v * 100) + '%', bx + 530, y);
-      y += 44;
-    });
-    btn(ctx, list, 'back', W / 2 - 110, y + 10, 220, 44, 'BACK');
-    return list;
-  },
-
-  drawSeries(ctx, W, H, series, progress) {
-    const list = [];
-    title(ctx, W, H, 'CHAMPIONSHIP', '6 tracks · 3 series · 3 mini-bosses · THE SOVEREIGN');
-    let y = H * 0.3;
-    series.forEach((s, i) => {
-      const done = progress.seriesDone[i];
-      const cur = progress.series === i;
-      ctx.fillStyle = cur ? '#ffd319' : '#e8e8f0';
-      ctx.font = 'bold 19px monospace'; ctx.textAlign = 'left';
-      ctx.fillText(`SERIES ${i + 1}: ${s.tracks.map((t) => t.toUpperCase()).join('  →  ')}  →  BOSS ${s.boss.toUpperCase()}${done ? '  ✓ CLEARED' : ''}`,
-        W / 2 - 330, y);
-      y += 46;
-    });
-    y += 10;
-    ctx.fillStyle = '#ff2e88'; ctx.font = 'bold 17px monospace'; ctx.textAlign = 'center';
-    ctx.fillText('Beat THE SOVEREIGN on Orbital Skyway to unlock the Omega Prototype + 2,500 CR.', W / 2, y);
-    btn(ctx, list, 'series:0', W / 2 - 160, y + 30, 320, 52, 'START SERIES ' + (progress.series + 1), { accent: true });
-    btn(ctx, list, 'back', W / 2 - 110, y + 96, 220, 44, 'BACK');
-    return list;
-  },
-
-  drawPause(ctx, W, H) {
-    const list = [];
-    ctx.fillStyle = 'rgba(5,5,15,0.72)'; ctx.fillRect(0, 0, W, H);
-    title(ctx, W, H, 'PAUSED', '');
-    btn(ctx, list, 'resume', W / 2 - 150, H * 0.36, 300, 52, 'RESUME', { accent: true });
-    btn(ctx, list, 'quit', W / 2 - 150, H * 0.36 + 66, 300, 52, 'QUIT TO TITLE');
-    return list;
-  },
-
-  drawBossIntro(ctx, W, H, boss) {
-    const list = [];
-    ctx.fillStyle = 'rgba(5,0,10,0.78)'; ctx.fillRect(0, 0, W, H);
-    title(ctx, W, H, '⚠ BOSS DUEL ⚠', '');
-    ctx.fillStyle = '#ff2e3d'; ctx.font = 'bold 34px monospace'; ctx.textAlign = 'center';
-    ctx.fillText(boss.name, W / 2, H * 0.36);
-    ctx.fillStyle = '#e8e8f0'; ctx.font = '17px monospace';
-    ctx.fillText(boss.desc, W / 2, H * 0.44, W * 0.7);
-    ctx.fillStyle = '#ffd319'; ctx.font = 'bold 18px monospace';
-    ctx.fillText('1 v 1 · 3 laps · beat the boss to advance', W / 2, H * 0.52);
-    btn(ctx, list, 'boss:go', W / 2 - 160, H * 0.6, 320, 56, 'START DUEL', { accent: true });
-    btn(ctx, list, 'back', W / 2 - 110, H * 0.6 + 70, 220, 44, 'BACK');
-    return list;
-  },
-
-  // ------------------------------------------------------------ race HUD
-  drawHUD(ctx, W, H, r) {
-    // r: { place, total, lap, laps, time, lastLap, bestLap, speedKmh, rpm01,
-    //      nos01, boosting, drifting, driftTime, relics, msg, msgT, trackName,
-    //      minimap, dots, finalLap, gear, manual }
-    ctx.textBaseline = 'middle';
-    // position
-    ctx.fillStyle = '#fff';
-    ctx.font = 'bold 44px monospace'; ctx.textAlign = 'left';
-    ctx.shadowColor = '#ff2e88'; ctx.shadowBlur = 12;
-    ctx.fillText(`${r.place}/${r.total}`, 22, 44);
-    ctx.shadowBlur = 0;
-    ctx.fillStyle = '#7df9ff'; ctx.font = 'bold 20px monospace';
-    ctx.fillText(`LAP ${r.lap}/${r.laps}`, 22, 82);
-    ctx.fillStyle = '#e8e8f0'; ctx.font = '16px monospace';
-    ctx.fillText(`TIME ${fmtTime(r.time)}`, 22, 108);
-    if (r.lastLap != null) ctx.fillText(`LAST ${fmtTime(r.lastLap)}`, 22, 130);
-    if (r.bestLap != null) ctx.fillText(`BEST ${fmtTime(r.bestLap)}`, 22, 152);
-    ctx.fillStyle = '#ffd319'; ctx.font = 'bold 16px monospace';
-    ctx.fillText(r.trackName.toUpperCase(), 22, 178);
-    if (r.finalLap) {
-      ctx.fillStyle = '#ff2e3d'; ctx.font = 'bold 22px monospace';
-      ctx.fillText('FINAL LAP!', 22, 204);
-    }
-    // minimap (top right)
-    const mw = 170, mh = 110, mx = W - mw - 18, my = 14;
-    panel(ctx, mx - 6, my - 6, mw + 12, mh + 12);
-    ctx.strokeStyle = '#00e5ff'; ctx.lineWidth = 2;
-    ctx.beginPath();
-    r.minimap.forEach((p, i) => {
-      const x = mx + 8 + p.x * (mw - 16), y = my + 8 + p.y * (mh - 16);
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    });
-    ctx.closePath(); ctx.stroke();
-    for (const d of r.dots) {
-      const x = mx + 8 + d.x * (mw - 16), y = my + 8 + d.y * (mh - 16);
-      ctx.fillStyle = d.color;
-      ctx.beginPath(); ctx.arc(x, y, d.me ? 5 : 3.5, 0, Math.PI * 2); ctx.fill();
-    }
-    // speedometer (bottom right)
-    const sx = W - 210, sy = H - 118;
-    panel(ctx, sx, sy, 192, 100);
-    ctx.fillStyle = '#fff'; ctx.font = 'bold 40px monospace'; ctx.textAlign = 'right';
-    ctx.fillText(String(Math.round(r.speedKmh)), sx + 118, sy + 42);
-    ctx.fillStyle = '#7df9ff'; ctx.font = 'bold 15px monospace'; ctx.textAlign = 'left';
-    ctx.fillText('km/h', sx + 124, sy + 44);
-    // RPM bar
-    ctx.fillStyle = '#222'; roundRect(ctx, sx + 12, sy + 66, 168, 10, 5); ctx.fill();
-    ctx.fillStyle = r.rpm01 > 0.85 ? '#ff2e3d' : '#ffd319';
-    roundRect(ctx, sx + 12, sy + 66, 168 * r.rpm01, 10, 5); ctx.fill();
-    ctx.fillStyle = '#e8e8f0'; ctx.font = 'bold 13px monospace'; ctx.textAlign = 'left';
-    ctx.fillText(r.manual ? `GEAR ${r.gear}` : 'AUTO', sx + 12, sy + 90);
-    // NOS bar (bottom left)
-    const nx = 22, ny = H - 64;
-    ctx.fillStyle = '#fff'; ctx.font = 'bold 16px monospace';
-    ctx.fillText('NOS', nx, ny - 16);
-    ctx.fillStyle = '#111a2a'; roundRect(ctx, nx, ny, 220, 18, 9); ctx.fill();
-    const nosGrad = ctx.createLinearGradient(nx, ny, nx + 220, ny);
-    nosGrad.addColorStop(0, '#00b4ff'); nosGrad.addColorStop(1, '#00e5ff');
-    ctx.fillStyle = nosGrad;
-    if (r.nos01 > 0) { roundRect(ctx, nx, ny, 220 * r.nos01, 18, 9); ctx.fill(); }
-    if (r.boosting) {
-      ctx.fillStyle = '#fff'; ctx.font = 'bold 15px monospace';
-      ctx.fillText('BOOST!', nx + 232, ny + 9);
-    }
-    // drift indicator (top-center, clear of the player car sprite)
-    if (r.drifting) {
-      ctx.fillStyle = '#ffb35c'; ctx.font = 'bold 22px monospace'; ctx.textAlign = 'center';
-      ctx.fillText(`DRIFT ${r.driftTime.toFixed(1)}s  +NOS`, W / 2, H * 0.38);
-    }
-    // relic icons
-    ctx.textAlign = 'left';
-    r.relics.forEach((name, i) => {
-      ctx.fillStyle = '#b45cff'; ctx.font = 'bold 13px monospace';
-      ctx.fillText('◆ ' + name, 22, H - 96 - i * 18);
-    });
-    // transient message
-    if (r.msg && r.msgT > 0) {
-      ctx.fillStyle = '#ffd319'; ctx.font = 'bold 26px monospace'; ctx.textAlign = 'center';
-      ctx.shadowColor = '#000'; ctx.shadowBlur = 6;
-      ctx.fillText(r.msg, W / 2, H * 0.3);
-      ctx.shadowBlur = 0;
-    }
-    return [];
-  },
-
-  drawCountdown(ctx, W, H, n) {
-    ctx.fillStyle = n === 0 ? '#00e5ff' : '#ffd319';
-    ctx.font = 'bold 110px monospace'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.shadowColor = '#ff2e88'; ctx.shadowBlur = 30;
-    ctx.fillText(n === 0 ? 'GO!' : String(n), W / 2, H * 0.42);
-    ctx.shadowBlur = 0;
-    return [];
-  },
-
-  drawResults(ctx, W, H, res) {
-    // res: { rows: [{name, color, time, me}], title, sub, credits, buttons }
-    const list = [];
-    title(ctx, W, H, res.title, res.sub);
-    const bw = 520, bx = W / 2 - bw / 2;
-    let y = H * 0.28;
-    panel(ctx, bx, y, bw, res.rows.length * 34 + 24);
-    res.rows.forEach((r, i) => {
-      ctx.fillStyle = r.me ? '#ffd319' : '#e8e8f0';
-      ctx.font = 'bold 18px monospace'; ctx.textAlign = 'left';
-      ctx.fillText(`${i + 1}. ${r.name}`, bx + 18, y + 30 + i * 34);
-      ctx.textAlign = 'right';
-      ctx.fillText(r.time, bx + bw - 18, y + 30 + i * 34);
-      ctx.textAlign = 'left';
-    });
-    y += res.rows.length * 34 + 44;
-    if (res.credits != null) {
-      ctx.fillStyle = '#ffd319'; ctx.font = 'bold 22px monospace'; ctx.textAlign = 'center';
-      ctx.fillText(`+${res.credits} CR`, W / 2, y);
-      y += 34;
-    }
-    (res.buttons || ['continue']).forEach((b, i) => {
-      const labels = { continue: 'CONTINUE', retry: 'RETRY RACE', next: 'NEXT TRACK', garage: 'GARAGE', title: 'TITLE' };
-      btn(ctx, list, b, W / 2 - 150, y + i * 62, 300, 50, labels[b] || b.toUpperCase(), { accent: i === 0 });
-    });
-    return list;
-  },
-};
+// hud.js — DOM menus + race HUD for Neon Velocity (real-3D edition).
+// Menus are real HTML buttons (easy to click, easy to test headlessly);
+// the race HUD is DOM over the WebGL canvas: position, lap, times, radar
+// minimap, speedometer + RPM + NOS bar with green zone, radio station,
+// rewinds left, drift chain, popups, speed lines and takedown flash.
 
 export function fmtTime(t) {
   if (t == null || !isFinite(t)) return '--:--.--';
   const m = Math.floor(t / 60), s = t - m * 60;
   return `${m}:${s < 10 ? '0' : ''}${s.toFixed(2)}`;
+}
+
+export function createUI(root) {
+  const menu = root.querySelector('#menu');
+  const hud = root.querySelector('#hud');
+  const msg = root.querySelector('#msg');
+  const count = root.querySelector('#countdown');
+  const flash = root.querySelector('#flash');
+  const speedlines = root.querySelector('#speedlines');
+  const viewport = root.querySelector('#viewport');
+  let minimapPts = [];
+  let msgTimer = null;
+  let lastHud = {};
+
+  function el(html) {
+    const d = document.createElement('div');
+    d.innerHTML = html;
+    return d;
+  }
+
+  function creditsLine(credits) {
+    return `<div class="credits">CR ${credits.toLocaleString('en-US')}</div>`;
+  }
+
+  function showMenu(html) {
+    menu.innerHTML = html;
+    menu.style.display = 'flex';
+    hud.style.display = 'none';
+  }
+  function hideMenu() {
+    menu.style.display = 'none';
+    hud.style.display = 'block';
+  }
+
+  const api = {
+    // ------------------------------------------------------------ menus
+    title(prof) {
+      showMenu(`
+        <h1 class="game-title">NEON VELOCITY</h1>
+        <div class="subtitle">— SUNSET GRAND PRIX · HORIZON FESTIVAL —</div>
+        <p class="tagline">Out-drive 5 rivals across 6 tracks. Win credits, tune your car, beat THE SOVEREIGN.</p>
+        <button class="btn accent" data-action="champ">🏁 CHAMPIONSHIP</button>
+        <button class="btn" data-action="single">SINGLE RACE</button>
+        <button class="btn" data-action="cars">SELECT CAR</button>
+        <button class="btn" data-action="garage">GARAGE</button>
+        <button class="btn" data-action="settings">SETTINGS</button>
+        <div class="foot">Car: ${prof.carName} · Credits: ${prof.credits.toLocaleString('en-US')} CR · Wins: ${prof.wins}</div>
+        <div class="foot dim">Keys: Arrows/WASD drive · Space NOS · C camera · M mute · R rewind · P pause · 1/2/3 radio</div>`);
+    },
+    tracks(tracks, unlocked) {
+      showMenu(`
+        <h1 class="game-title small">SELECT TRACK</h1>
+        ${tracks.map((t, i) => `
+          <button class="btn track ${unlocked[i] ? '' : 'disabled'}" data-action="track:${t.id}" ${unlocked[i] ? '' : 'disabled'}>
+            ${unlocked[i] ? '' : '🔒 '}${i + 1}. ${t.name} · ${'★'.repeat(Math.min(5, t.difficulty))}${'☆'.repeat(Math.max(0, 5 - t.difficulty))}
+            <span class="track-desc">${t.desc}</span>
+          </button>`).join('')}
+        <button class="btn" data-action="back">BACK</button>`);
+    },
+    cars(cars, owned, credits, current) {
+      showMenu(`
+        <h1 class="game-title small">SELECT CAR</h1>
+        ${creditsLine(credits)}
+        ${cars.map((c) => {
+          const has = owned.includes(c.id);
+          const label = `${has ? '' : '🔒 '}${c.name} · ${c.tag} · ${has ? 'OWNED' : c.price + ' CR'}`;
+          return `<button class="btn car ${current === c.id ? 'accent' : ''} ${!has && credits < c.price ? 'disabled' : ''}"
+            data-action="car:${c.id}" ${!has && credits < c.price ? 'disabled' : ''}>${label}
+            <span class="track-desc">${c.desc}</span></button>`;
+        }).join('')}
+        <button class="btn" data-action="back">BACK</button>`);
+    },
+    garage(g) {
+      showMenu(`
+        <h1 class="game-title small">GARAGE — ${g.carName}</h1>
+        ${creditsLine(g.credits)}
+        <div class="section">UPGRADES (4 categories × 4 levels)</div>
+        <div class="grid4">
+          ${g.upgrades.map((u) => {
+            const lv = g.levels[u.id] || 0;
+            const maxed = lv >= u.max;
+            const cost = maxed ? 0 : u.costs[lv];
+            return `<button class="btn small ${maxed || g.credits < cost ? 'disabled' : ''}" data-action="up:${u.id}" ${maxed || g.credits < cost ? 'disabled' : ''}>
+              ${u.name} Lv${lv}${maxed ? ' MAX' : ' · ' + cost + ' CR'}
+              <span class="bar"><span style="width:${(lv / u.max) * 100}%"></span></span></button>`;
+          }).join('')}
+        </div>
+        <div class="section">RELICS — equip up to 3</div>
+        <div class="grid6">
+          ${g.relics.map((r) => {
+            const has = g.equipped.includes(r.id);
+            const owned = g.ownedRelics.includes(r.id);
+            return `<button class="btn tiny ${has ? 'accent' : ''} ${!owned && g.credits < r.cost ? 'disabled' : ''}"
+              data-action="relic:${r.id}" title="${r.desc}" ${!owned && g.credits < r.cost ? 'disabled' : ''}>
+              ${has ? '✓ ' : ''}${r.name}${owned ? '' : ' · ' + r.cost}</button>`;
+          }).join('')}
+        </div>
+        <div class="section">PAINT — body / underglow / exhaust</div>
+        ${['body', 'underglow', 'flame'].map((slot) => `
+          <div class="paint-row"><span>${slot.toUpperCase()}:</span>
+            ${g.palette.map((p) => `<button class="swatch ${g.colors[slot] === p.id ? 'sel' : ''}"
+              data-action="paint:${slot}:${p.id}" style="background:${p.hex}" title="${p.name}"></button>`).join('')}
+          </div>`).join('')}
+        <button class="btn" data-action="back">BACK</button>`);
+    },
+    settings(s) {
+      const row = (label, key, values, current) => `
+        <div class="set-row"><span>${label}</span><span class="set-btns">
+          ${values.map((v) => `<button class="btn tiny ${current === v ? 'accent' : ''}" data-action="${key}:${v}">${v.toUpperCase()}</button>`).join('')}
+        </span></div>`;
+      showMenu(`
+        <h1 class="game-title small">SETTINGS</h1>
+        ${row('AI DIFFICULTY', 'diff', ['rookie', 'pro', 'ace'], s.difficulty)}
+        ${row('GRAPHICS QUALITY', 'quality', ['low', 'medium', 'high'], s.quality)}
+        ${row('TRANSMISSION', 'trans', ['auto', 'manual'], s.transmission)}
+        ${[['Master', 'master'], ['SFX', 'sfx'], ['Music', 'music']].map(([label, key]) => `
+          <div class="set-row"><span>${label.toUpperCase()} VOLUME</span>
+            <input type="range" min="0" max="100" value="${Math.round(s.volumes[key] * 100)}" data-vol="${key}">
+            <span class="vol-val">${Math.round(s.volumes[key] * 100)}%</span></div>`).join('')}
+        <button class="btn" data-action="back">BACK</button>`);
+    },
+    series(series, progress) {
+      showMenu(`
+        <h1 class="game-title small">HORIZON FESTIVAL — CHAMPIONSHIP</h1>
+        <p class="tagline">6 tracks · 3 series · 3 mini-bosses · THE SOVEREIGN</p>
+        ${series.map((s, i) => `
+          <div class="series-row ${progress.series === i ? 'cur' : ''}">
+            SERIES ${i + 1}: ${s.tracks.map((t) => t.toUpperCase()).join('  →  ')} → BOSS ${s.boss.toUpperCase()}
+            ${progress.seriesDone[i] ? ' ✓ CLEARED' : ''}
+          </div>`).join('')}
+        <p class="tagline gold">Beat THE SOVEREIGN on Orbital Skyway to unlock the Omega Prototype + 2,500 CR.</p>
+        <button class="btn accent" data-action="series:0">START SERIES ${progress.series + 1}</button>
+        <button class="btn" data-action="back">BACK</button>`);
+    },
+    bossIntro(boss) {
+      showMenu(`
+        <h1 class="game-title small danger">⚠ BOSS DUEL ⚠</h1>
+        <div class="boss-name">${boss.name}</div>
+        <p class="tagline">${boss.desc}</p>
+        <p class="tagline gold">1 v 1 · 3 laps · beat the boss to advance</p>
+        <button class="btn accent" data-action="boss:go">START DUEL</button>
+        <button class="btn" data-action="back">BACK</button>`);
+    },
+    pause() {
+      showMenu(`
+        <h1 class="game-title small">PAUSED</h1>
+        <button class="btn accent" data-action="resume">RESUME</button>
+        <button class="btn" data-action="quit">QUIT TO TITLE</button>`);
+    },
+    results(res) {
+      showMenu(`
+        <h1 class="game-title small">${res.title}</h1>
+        <p class="tagline">${res.sub}</p>
+        <div class="results">
+          ${res.rows.map((r, i) => `
+            <div class="res-row ${r.me ? 'me' : ''}">
+              <span>${i + 1}. <b style="color:${r.color}">${r.name}</b></span><span>${r.time}</span>
+            </div>`).join('')}
+        </div>
+        ${res.credits != null ? `<div class="credits-big">+${res.credits} CR</div>` : ''}
+        ${(res.buttons || ['continue']).map((b, i) => {
+          const labels = { continue: 'CONTINUE', retry: 'RETRY RACE', next: 'NEXT TRACK', garage: 'GARAGE', title: 'TITLE' };
+          return `<button class="btn ${i === 0 ? 'accent' : ''}" data-action="${b}">${labels[b] || b.toUpperCase()}</button>`;
+        }).join('')}`);
+    },
+    hideMenu,
+    showHUD() { hideMenu(); },
+
+    // ------------------------------------------------------------ race HUD
+    minimapInit(spline) {
+      const pts = spline.samples.map((s) => [s.pos[0], s.pos[2]]);
+      let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+      for (const [x, z] of pts) {
+        minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+        minZ = Math.min(minZ, z); maxZ = Math.max(maxZ, z);
+      }
+      const sx = maxX - minX || 1, sz = maxZ - minZ || 1;
+      minimapPts = pts.map(([x, z]) => [(x - minX) / sx, (z - minZ) / sz]);
+    },
+    minimapPoint(frac) {
+      if (!minimapPts.length) return [0.5, 0.5];
+      const f = Math.max(0, Math.min(0.999, frac));
+      const i = Math.floor(f * minimapPts.length);
+      return minimapPts[i];
+    },
+    minimapDraw(dots) {
+      const cv = hud.querySelector('#minimap');
+      if (!cv || !minimapPts.length) return;
+      const g = cv.getContext('2d');
+      const W = cv.width, H = cv.height;
+      g.clearRect(0, 0, W, H);
+      g.strokeStyle = '#00e5ff'; g.lineWidth = 2;
+      g.beginPath();
+      minimapPts.forEach(([x, y], i) => {
+        const px = 6 + x * (W - 12), py = 6 + y * (H - 12);
+        if (i === 0) g.moveTo(px, py); else g.lineTo(px, py);
+      });
+      g.closePath(); g.stroke();
+      for (const d of dots) {
+        const px = 6 + d.x * (W - 12), py = 6 + d.y * (H - 12);
+        g.fillStyle = d.color;
+        g.beginPath(); g.arc(px, py, d.me ? 5 : 3.5, 0, Math.PI * 2); g.fill();
+      }
+    },
+    updateHUD(r) {
+      const set = (id, v) => {
+        if (lastHud[id] !== v) {
+          lastHud[id] = v;
+          const e = hud.querySelector('#' + id);
+          if (e) e.textContent = v;
+        }
+      };
+      set('hud-place', `${r.place}/${r.total}`);
+      set('hud-lap', `LAP ${r.lap}/${r.laps}`);
+      set('hud-time', `TIME ${fmtTime(r.time)}`);
+      set('hud-last', r.lastLap != null ? `LAST ${fmtTime(r.lastLap)}` : '');
+      set('hud-best', r.bestLap != null ? `BEST ${fmtTime(r.bestLap)}` : '');
+      set('hud-track', r.trackName.toUpperCase());
+      set('hud-final', r.finalLap ? 'FINAL LAP!' : '');
+      set('hud-speed', String(Math.round(r.speedKmh)));
+      set('hud-gear', r.manual ? `GEAR ${r.gear}` : 'AUTO');
+      set('hud-station', r.station || '');
+      set('hud-rewind', `REWIND ×${r.rewinds}`);
+      set('hud-drift', r.drifting ? `DRIFT ${r.driftTime.toFixed(1)}s ×${Math.max(1, r.driftChain)}` : '');
+      set('hud-nos-label', r.boosting ? `NOS L${r.nosLevel}${r.perfect ? ' ★PERFECT!' : ''}` : 'NOS');
+      const nosBar = hud.querySelector('#hud-nos-fill');
+      if (nosBar) nosBar.style.width = `${Math.round(r.nos01 * 100)}%`;
+      const rpmBar = hud.querySelector('#hud-rpm-fill');
+      if (rpmBar) {
+        rpmBar.style.width = `${Math.round(r.rpm01 * 100)}%`;
+        rpmBar.style.background = r.rpm01 > 0.85 ? '#ff2e3d' : '#ffd319';
+      }
+      if (r.dots) this.minimapDraw(r.dots);
+    },
+    countdown(n) {
+      count.textContent = n === 0 ? 'GO!' : String(n);
+      count.style.display = 'block';
+      count.className = n === 0 ? 'go' : '';
+    },
+    countdownHide() { count.style.display = 'none'; },
+    popup(text, sub) {
+      msg.innerHTML = sub ? `<b>${text}</b><span>${sub}</span>` : `<b>${text}</b>`;
+      msg.style.display = 'block';
+      msg.classList.remove('pop');
+      void msg.offsetWidth;
+      msg.classList.add('pop');
+      clearTimeout(msgTimer);
+      msgTimer = setTimeout(() => { msg.style.display = 'none'; }, 1800);
+    },
+    takedownFlash() {
+      flash.classList.remove('on');
+      void flash.offsetWidth;
+      flash.classList.add('on');
+    },
+    setSpeedLines(on) {
+      speedlines.style.display = on ? 'block' : 'none';
+    },
+    menuEl: menu,
+    root,
+  };
+  return api;
 }

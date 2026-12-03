@@ -3,14 +3,47 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Neon Velocity — Sunset Grand Prix · Ultimate Edition</title>
+<title>Neon Velocity — Sunset Grand Prix · Horizon Festival</title>
 <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
 <main class="stage">
-  <canvas id="game" width="960" height="600" aria-label="Neon Velocity — Sunset Grand Prix Ultimate Edition racing game"></canvas>
-  <p class="hint">Neon Velocity — Sunset Grand Prix · Ultimate Edition. Six tracks, five cars, sixteen upgrades, twelve relics, four bosses. Beat THE SOVEREIGN.</p>
-  <p class="hint small">Keys: Arrows / WASD drive · Space NOS · C camera · M mute · R reset · P pause · E/Q shift (manual)</p>
+  <div id="viewport">
+    <canvas id="game" width="960" height="600" aria-label="Neon Velocity — Sunset Grand Prix 3D racing game"></canvas>
+    <div id="speedlines"></div>
+    <div id="flash"></div>
+    <div id="hud" style="display:none">
+      <div class="hud-tl">
+        <div id="hud-place">1/6</div>
+        <div id="hud-lap">LAP 1/3</div>
+        <div id="hud-time">TIME 0:00.00</div>
+        <div id="hud-last"></div>
+        <div id="hud-best"></div>
+        <div id="hud-track"></div>
+        <div id="hud-final"></div>
+      </div>
+      <div class="hud-tr">
+        <canvas id="minimap" width="170" height="110"></canvas>
+        <div id="hud-station"></div>
+      </div>
+      <div class="hud-br">
+        <div class="speedo"><span id="hud-speed">0</span><span class="unit">km/h</span></div>
+        <div class="rpm"><div id="hud-rpm-fill"></div></div>
+        <div id="hud-gear">AUTO</div>
+      </div>
+      <div class="hud-bl">
+        <div id="hud-nos-label">NOS</div>
+        <div class="nosbar"><div id="hud-nos-fill"></div><div class="nos-green"></div></div>
+        <div id="hud-rewind">REWIND ×3</div>
+        <div id="hud-drift"></div>
+      </div>
+    </div>
+    <div id="msg" style="display:none"></div>
+    <div id="countdown" style="display:none"></div>
+    <div id="menu"></div>
+  </div>
+  <p class="hint">Neon Velocity — Sunset Grand Prix · Horizon Festival. Six tracks, five cars, sixteen upgrades, twelve relics, four bosses. Pure racing — no obstacles, just speed.</p>
+  <p class="hint small">Keys: Arrows/WASD drive · Space NOS (tap L1 / hold L3) · C camera · M mute · R rewind (hold) · P pause · 1/2/3 radio · E/Q shift (manual)</p>
 </main>
 <script type="module" src="src/main.js"></script>
 </body>

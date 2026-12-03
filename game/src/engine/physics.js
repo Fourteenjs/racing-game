@@ -1,64 +1,81 @@
-// Arcade physics for Neon Velocity — Ultimate Edition.
-// A car has: z (distance along the track), x (lateral offset in road
-// half-widths, -1..1 is on the road), speed, plus drift/NOS/air state.
-// All units: z in world units, speed in world units/sec, dt in seconds.
-// Physics is pure functions + a small per-car state object; no DOM, no audio
-// here (the game layer wires sound effects to the events returned).
+// physics.js — arcade 3D physics for Neon Velocity (real-3D edition).
+// A car lives on the track spline: s (arc distance along the track), d
+// (lateral offset in world units, |d| <= ROAD_HALF is on the road), speed,
+// yaw (heading offset from the track tangent), y (air height above the road).
+// Speeds in world units/sec.
+//
+// ZERO OBSTACLES: there is no spin-out, no slow-down penalty, no hazard
+// state anywhere in this file. The only ways to lose speed are braking,
+// drifting, going off-road, or being rammed — pure racing.
 
-export const MAX_CENTRIFUGAL = 0.31;
+import { ROAD_HALF } from '../data/tracks.js';
+import { NITRO, REWIND } from '../data/cars.js';
+import { clamp } from './math3.js';
 
 export function makeCarState(stats) {
   return {
-    z: 0, x: 0, speed: 0,
-    // stats (already upgraded)
+    s: 0, d: 0, y: 0, yVel: 0, speed: 0, yaw: 0,
     topSpeed: stats.topSpeed, accel: stats.accel, grip: stats.grip,
     nosPower: stats.nosPower, nosMax: stats.nosMax, mass: stats.mass,
     driftCharge: stats.driftCharge,
     nos: stats.nosMax * 0.6, // start with a 60% tank
-    drifting: false, driftTime: 0, driftDir: 0,
-    boosting: false, boostTimer: 0, // boost-pad timer
-    airborne: 0, // seconds left in the air after a ramp
-    spin: 0, // seconds left spinning after oil
-    slowTimer: 0, slowFactor: 1, // EMP penalty
-    offroad: false,
-    lap: 1, lapStart: 0, lastLap: null, bestLap: null,
+    drifting: false, driftTime: 0, driftDir: 0, driftChain: 0, driftScore: 0,
+    boosting: false, nosLevel: 0, nosHold: 0, perfectNos: 0, boostTimer: 0,
+    airborne: 0, offroad: false,
+    lap: 1, lastLap: null, bestLap: null,
     finished: false, finishTime: null,
     gear: 1,
   };
 }
 
 // One physics step for a single car.
-// input: { gas, brake, steer (-1..1), nos }
-// seg: the segment under the car { curve, grip }
-// opts: { dt, relics:Set, fork:{active, dx, half} , trackGrip }
-// Returns events: ['scrape'|'oil'|'boost'|'nitro'|'emp'|'ramp'|'land'|...]
-export function stepCar(car, input, seg, opts) {
+// input: { gas, brake, steer (-1..1), drift, nos, nosReleased }
+// spline: TrackSpline; trackGrip: theme grip; relics: Set
+// opts: { dt, slipstream, finalLap, branch (branch zone or null) }
+// Returns events: ['perfect'|'driftbank'|'land'|'scrape'|'nosend'|...]
+export function stepCar(car, input, spline, trackGrip, relics, opts) {
   const dt = opts.dt;
   const events = [];
-  const relics = opts.relics || new Set();
-  const trackGrip = opts.trackGrip ?? 1;
 
-  if (car.spin > 0) {
-    car.spin -= dt;
-    car.speed *= (1 - 2.2 * dt);
-    if (car.speed < 0) car.speed = 0;
-    return events;
+  const sm = spline.at(car.s);
+  const branch = opts.branch || null;
+  const half = ROAD_HALF + (branch && Math.sign(car.d) === branch.side ? branch.extraWidth : 0);
+
+  // --- nitro: 3 levels by hold time; perfect nitro in the green zone.
+  if (input.nos && car.nos > 0.05 && car.speed > 8) {
+    if (!car.boosting) {
+      car.boosting = true;
+      car.nosHold = 0;
+      const frac = car.nos / car.nosMax;
+      car.perfectNos = (frac >= NITRO.greenLow && frac <= NITRO.greenHigh) ? NITRO.perfectSecs : 0;
+      if (car.perfectNos > 0) events.push('perfect');
+    }
+    car.nosHold += dt;
+    car.nosLevel = car.nosHold >= NITRO.levels[2].minHold ? 3
+      : car.nosHold >= NITRO.levels[1].minHold ? 2 : 1;
+    const lvl = NITRO.levels[car.nosLevel - 1];
+    const power = car.perfectNos > 0 ? NITRO.perfectPower : car.nosPower * (lvl.power / 1.45);
+    car.nos = Math.max(0, car.nos - lvl.drain * dt * (car.nosMax / 3.2));
+    car._nosPower = power;
+    if (car.perfectNos > 0) car.perfectNos -= dt;
+    if (car.nos <= 0) { car.boosting = false; car.nosLevel = 0; }
+  } else if (car.boosting) {
+    car.boosting = false;
+    car.nosLevel = 0;
+    if (input.nosReleased) events.push('nosend');
   }
 
-  const onFork = opts.fork && opts.fork.active;
-  const forkDx = onFork ? opts.fork.dx : 0;
-  const forkHalf = onFork ? opts.fork.half : 0;
-
   // --- longitudinal ---
-  const boosting = input.nos && car.nos > 0 && car.speed > 500;
-  car.boosting = boosting;
-  let targetTop = car.topSpeed * car.slowFactor;
+  let targetTop = car.topSpeed;
   if (relics.has('fury') && opts.finalLap) targetTop *= 1.08;
-  if (relics.has('aero') && !boosting) targetTop *= 1.04;
+  if (relics.has('aero') && !car.boosting) targetTop *= 1.04;
   if (relics.has('light')) targetTop *= 0.98;
-  if (boosting) targetTop *= car.nosPower;
-  if (car.boostTimer > 0) { targetTop *= 1.35; car.boostTimer -= dt; }
+  if (car.boosting) targetTop *= car._nosPower || car.nosPower;
+  if (car.boostTimer > 0) { targetTop *= 1.3; car.boostTimer -= dt; }
   if (opts.slipstream) targetTop *= relics.has('slipmaster') ? 1.16 : 1.08;
+  if (branch && Math.sign(car.d) === branch.side && Math.abs(car.d) > ROAD_HALF) {
+    targetTop *= branch.bonus; // shortcut lane is faster
+  }
 
   let accel = car.accel;
   if (relics.has('light')) accel *= 1.06;
@@ -69,19 +86,17 @@ export function stepCar(car, input, seg, opts) {
     if (car.speed > targetTop) car.speed += (targetTop - car.speed) * 2.2 * dt;
   } else if (input.brake) {
     car.speed -= car.accel * 1.35 * dt;
-    if (car.speed < -1800) car.speed = -1800;
+    if (car.speed < -18) car.speed = -18;
   } else {
-    // natural drag
     car.speed -= car.speed * 0.35 * dt;
     if (car.speed < 0) car.speed = 0;
   }
-  if (car.speed > targetTop && !boosting && car.boostTimer <= 0) {
+  if (car.speed > targetTop && !car.boosting && car.boostTimer <= 0) {
     car.speed += (targetTop - car.speed) * 1.2 * dt;
   }
   if (car.speed < 0) car.speed = 0;
 
-  // NOS drain / drift charge.
-  if (boosting) car.nos = Math.max(0, car.nos - dt);
+  // Drift charges NOS.
   if (car.drifting) {
     const rate = car.driftCharge * (relics.has('driftking') ? 2 : 1);
     car.nos = Math.min(car.nosMax, car.nos + rate * dt);
@@ -89,86 +104,127 @@ export function stepCar(car, input, seg, opts) {
 
   // --- steering + drift ---
   const speed01 = Math.min(1, car.speed / car.topSpeed);
-  const steerAuthority = car.grip * trackGrip * (0.55 + 0.45 * speed01);
+  const grip = car.grip * trackGrip * (car.airborne > 0 ? 0.25 : 1);
+  let steerAuthority = grip * (0.55 + 0.45 * speed01);
+  if (relics.has('corner') && speed01 > 0.6) steerAuthority *= 1.1;
   let steer = input.steer * steerAuthority;
-  if (relics.has('corner') && speed01 > 0.6) steer *= 1.1;
-  // Drift: hard steer while fast and (brake tap or lift) — game layer sets
-  // input.drift when the player holds a turn at speed with brake.
-  const wantDrift = input.drift && speed01 > 0.55 && Math.abs(input.steer) > 0.6;
-  if (wantDrift && !car.drifting) { car.drifting = true; car.driftTime = 0; car.driftDir = Math.sign(input.steer); }
+  const wantDrift = input.drift && speed01 > 0.45 && Math.abs(input.steer) > 0.45;
+  if (wantDrift && !car.drifting) {
+    car.drifting = true; car.driftTime = 0; car.driftDir = Math.sign(input.steer);
+    car.driftChain += 1;
+  }
   if (car.drifting) {
     car.driftTime += dt;
-    steer *= 1.45;
-    car.speed *= (1 - 0.12 * dt); // drift scrubs a little speed
-    if (!input.steer || Math.sign(input.steer) !== car.driftDir || speed01 < 0.4) {
+    steer *= 1.5;
+    car.speed *= (1 - 0.1 * dt); // drift scrubs a little speed
+    if (!input.steer || Math.sign(input.steer) !== car.driftDir || speed01 < 0.35) {
+      // Bank the drift chain when the drift ends cleanly.
+      if (car.driftTime > 0.4) {
+        car.driftScore += Math.floor(car.driftTime * 10) * car.driftChain;
+        events.push('driftbank');
+      }
       car.drifting = false;
+      car.driftChain = 0;
     }
   }
-  const dx = dt * 2.4 * speed01;
-  car.x += dx * steer;
+  // Yaw: heading offset from the track tangent; steering turns the car.
+  car.yaw += steer * dt * (1.6 + speed01 * 1.4);
+  car.yaw *= (1 - 2.2 * dt); // heading relaxes back to the tangent
+  car.yaw = clamp(car.yaw, -0.6, 0.6);
+  // Lateral movement follows the yaw.
+  car.d += Math.sin(car.yaw) * car.speed * dt * 1.15;
+  // Centrifugal push on curves (track curvature pushes the car outward).
+  car.d -= sm.curv * car.speed * dt * 0.35 * (1 - grip * 0.5);
 
-  // Centrifugal push on curves.
-  car.x -= dx * speed01 * seg.curve * MAX_CENTRIFUGAL;
-
-  // --- road bounds / fork ---
-  const onMain = Math.abs(car.x) <= 1.0;
-  const onForkRoad = onFork && Math.abs(car.x - forkDx) <= forkHalf;
-  const onRoad = onMain || onForkRoad;
+  // --- road bounds: off-road slows you gently; the guardrail just bounces.
+  const onRoad = Math.abs(car.d) <= half;
   car.offroad = !onRoad;
   if (!onRoad) {
-    const slow = relics.has('guard') ? 0.35 : 0.55;
+    const slow = relics.has('guard') ? 0.3 : 0.5;
     car.speed *= (1 - slow * dt);
-    if (Math.abs(car.x) > 1.25 && !onForkRoad) {
-      // guardrail scrape
+    const limit = half + 1.2;
+    if (Math.abs(car.d) > limit) {
       events.push('scrape');
-      car.speed *= (1 - (relics.has('guard') ? 0.25 : 0.6) * dt);
-      if (car.x > 0) car.x = Math.max(car.x - 0.6 * dt, 1.25);
-      else car.x = Math.min(car.x + 0.6 * dt, -1.25);
-      car.x = Math.max(-1.35, Math.min(1.35, car.x));
+      car.speed *= (1 - (relics.has('guard') ? 0.2 : 0.5) * dt);
+      car.d = clamp(car.d, -limit, limit);
+      car.yaw *= 0.4;
     }
   }
 
-  // --- air time ---
-  if (car.airborne > 0) {
-    car.airborne -= dt;
-    if (car.airborne <= 0) { events.push('land'); car.nos = Math.min(car.nosMax, car.nos + 0.8); }
-  }
-
-  // --- slow timer (EMP) ---
-  if (car.slowTimer > 0) {
-    car.slowTimer -= dt;
-    car.slowFactor = 0.5;
-    if (car.slowTimer <= 0) car.slowFactor = 1;
+  // --- air time (ramps): forgiving landing, NOS refill on touchdown.
+  if (car.yVel !== 0 || car.y > 0) {
+    car.yVel -= 22 * dt; // gravity
+    car.y += car.yVel * dt;
+    if (car.y <= 0) {
+      car.y = 0;
+      const wasAir = car.airborne > 0;
+      car.yVel = 0;
+      car.airborne = 0;
+      if (wasAir) {
+        car.nos = Math.min(car.nosMax, car.nos + 0.9);
+        events.push('land');
+      }
+    } else {
+      car.airborne += dt;
+    }
   }
 
   // Advance along the track.
-  car.z += car.speed * dt;
+  car.s += car.speed * dt;
 
-  // Gear indicator (manual/auto flavour): 5 gears by speed fraction.
+  // Gear indicator: 5 gears by speed fraction.
   car.gear = 1 + Math.min(4, Math.floor(speed01 * 5));
 
   return events;
 }
 
-// Car-car collision: push the two cars apart laterally, exchange a little
-// speed. Returns true if a hit happened. Heavier car wins the shove.
-export function collideCars(a, b, relicsA) {
-  const dz = Math.abs(a.z - b.z);
-  if (dz > 450) return false;
-  const dx = Math.abs(a.x - b.x);
-  if (dx > 0.28) return false;
-  const push = 0.22;
-  if (a.x <= b.x) { a.x -= push * (b.mass / a.mass) * 0.5; b.x += push * (a.mass / b.mass) * 0.5; }
-  else { a.x += push * (b.mass / a.mass) * 0.5; b.x -= push * (a.mass / b.mass) * 0.5; }
-  const loss = relicsA && relicsA.has('spikes') ? 0 : 0.12;
-  a.speed *= (1 - loss * (b.mass / a.mass));
-  b.speed *= (1 - 0.12 * (a.mass / b.mass));
-  return true;
+// Car-car collision in (s, d) space. Pushes the cars apart laterally and
+// exchanges a little speed. Returns 'hit' | 'takedown' | null.
+// A takedown happens when the attacker is much faster and hits the victim
+// from the rear or side — the victim spins out (the attacker never does).
+export function collideCars(a, b, relicsA, relSpeed) {
+  const ds = Math.abs(a.s - b.s);
+  if (ds > 5.5) return null;
+  const dd = Math.abs(a.d - b.d);
+  if (dd > 2.6) return null;
+  const push = 0.9;
+  const massA = a.mass, massB = b.mass;
+  if (a.d <= b.d) { a.d -= push * (massB / massA) * 0.5; b.d += push * (massA / massB) * 0.5; }
+  else { a.d += push * (massB / massA) * 0.5; b.d -= push * (massA / massB) * 0.5; }
+  const loss = relicsA && relicsA.has('spikes') ? 0 : 0.1;
+  a.speed *= (1 - loss * (massB / massA));
+  b.speed *= (1 - 0.1 * (massA / massB));
+  // Takedown: attacker at least 14 u/s faster, hitting from behind/side.
+  if (relSpeed > 14 && a.s <= b.s + 2) return 'takedown';
+  return 'hit';
 }
 
 // Slipstream check: is `a` directly behind `b` (within range, same lane)?
 export function inSlipstream(a, b, range) {
-  const dz = b.z - a.z;
-  if (dz <= 0 || dz > range) return false;
-  return Math.abs(a.x - b.x) < 0.35;
+  const ds = b.s - a.s;
+  if (ds <= 0 || ds > range) return false;
+  return Math.abs(a.d - b.d) < 3;
+}
+
+// ------------------------------------------------------------ rewind
+// Ring buffer of race snapshots at REWIND.rate Hz, holding REWIND.seconds.
+export class RewindBuffer {
+  constructor() {
+    this.buf = [];
+    this.max = Math.floor(REWIND.seconds * REWIND.rate);
+  }
+  push(snapshot) {
+    this.buf.push(snapshot);
+    if (this.buf.length > this.max) this.buf.shift();
+  }
+  // Pop the newest snapshot (rewind one step back in time).
+  pop() {
+    return this.buf.length ? this.buf.pop() : null;
+  }
+  // Newest snapshot without removing it.
+  peek() {
+    return this.buf.length ? this.buf[this.buf.length - 1] : null;
+  }
+  get length() { return this.buf.length; }
+  clear() { this.buf = []; }
 }

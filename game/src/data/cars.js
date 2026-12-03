@@ -1,6 +1,7 @@
-// Cars, upgrades, relics, rivals and bosses for Neon Velocity — Ultimate Edition.
-// All numbers are game data, tuned so a starter car can win Sunset Coast on
-// Rookie and a fully tuned Phantom Hyper can challenge THE SOVEREIGN.
+// cars.js — cars, upgrades, relics, rivals, bosses, radio stations, nitro.
+// Speeds are in 3D world units/sec: a lap is ~50-60s at top speed.
+// All numbers tuned so a starter car can win Sunset Coast on Rookie and a
+// fully tuned Phantom Hyper can challenge THE SOVEREIGN.
 
 export const PALETTE = [
   { id: 'magenta', name: 'Cyber Magenta', hex: '#ff2e88' },
@@ -18,31 +19,31 @@ export const CARS = [
   {
     id: 'spectre', name: 'Spectre GT', tag: 'STARTER',
     desc: 'Classic 80s sports car. Balanced in speed, acceleration and handling.',
-    color: '#ff2e88', topSpeed: 8200, accel: 5200, grip: 0.62, nosPower: 1.5,
+    color: '#ff2e88', topSpeed: 88, accel: 52, grip: 0.62, nosPower: 1.5,
     nosMax: 3.2, mass: 1.0, driftCharge: 0.5, price: 0,
   },
   {
     id: 'valkyrie', name: 'Valkyrie Drift', tag: 'DRIFT',
     desc: 'Light coupe with razor steering. Charges NOS twice as fast while drifting.',
-    color: '#00e5ff', topSpeed: 8600, accel: 5800, grip: 0.78, nosPower: 1.55,
+    color: '#00e5ff', topSpeed: 92, accel: 58, grip: 0.78, nosPower: 1.55,
     nosMax: 3.4, mass: 0.85, driftCharge: 1.0, price: 800,
   },
   {
     id: 'titan', name: 'Titan Muscle', tag: 'POWER',
     desc: 'Heavy muscle car. Huge top speed and mass — shoves rivals aside.',
-    color: '#ff7a2a', topSpeed: 9200, accel: 4600, grip: 0.5, nosPower: 1.45,
+    color: '#ff7a2a', topSpeed: 98, accel: 46, grip: 0.5, nosPower: 1.45,
     nosMax: 3.0, mass: 1.5, driftCharge: 0.35, price: 1500,
   },
   {
     id: 'phantom', name: 'Phantom Hyper', tag: 'AERO',
     desc: 'Futuristic aero supercar. Extreme acceleration, almost no drag.',
-    color: '#b45cff', topSpeed: 9000, accel: 6800, grip: 0.66, nosPower: 1.65,
+    color: '#b45cff', topSpeed: 96, accel: 68, grip: 0.66, nosPower: 1.65,
     nosMax: 3.8, mass: 0.9, driftCharge: 0.55, price: 2600,
   },
   {
     id: 'omega', name: 'Omega Prototype', tag: 'BOSS REWARD',
     desc: 'Experimental plasma racer. Unlocked only by beating THE SOVEREIGN.',
-    color: '#ffd319', topSpeed: 9900, accel: 7200, grip: 0.72, nosPower: 1.8,
+    color: '#ffd319', topSpeed: 105, accel: 72, grip: 0.72, nosPower: 1.8,
     nosMax: 4.5, mass: 0.95, driftCharge: 0.7, price: 0, bossOnly: true,
   },
 ];
@@ -64,7 +65,6 @@ export const UPGRADES = [
     costs: [250, 500, 1000, 1800], apply: (s, lv) => { s.nosMax *= 1 + 0.2 * lv; s.nosPower *= 1 + 0.05 * lv; } },
 ];
 
-// Apply owned upgrades (levels: {engine: n, turbo: n, ...}) to a base stat set.
 export function applyUpgrades(car, levels) {
   const s = { topSpeed: car.topSpeed, accel: car.accel, grip: car.grip,
     nosPower: car.nosPower, nosMax: car.nosMax, mass: car.mass, driftCharge: car.driftCharge };
@@ -154,9 +154,34 @@ export const SERIES = [
 ];
 export const FINAL_BOSS = 'sovereign';
 
-// AI difficulty: scales rival top speed and how clean they drive.
-export const DIFFICULTY = {
-  rookie: { name: 'Rookie', speed: 0.88, mistakes: 0.25 },
-  pro: { name: 'Pro', speed: 0.95, mistakes: 0.1 },
-  ace: { name: 'Ace', speed: 1.0, mistakes: 0.02 },
+// --------------------------------------------------------- nitro (Asphalt)
+// 3 levels: tap = short L1 burst, medium hold = L2, full hold = L3 burn.
+// Activating while the tank is in the green zone = PERFECT NITRO bonus.
+export const NITRO = {
+  greenLow: 0.6, greenHigh: 0.9, // green zone on the NOS bar
+  levels: [
+    { power: 1.3, drain: 0.55, minHold: 0.0, name: 'NITRO L1' },
+    { power: 1.45, drain: 0.8, minHold: 0.25, name: 'NITRO L2' },
+    { power: 1.6, drain: 1.15, minHold: 0.6, name: 'NITRO L3' },
+  ],
+  perfectPower: 1.85,
+  perfectSecs: 1.0,
+  takedownReward: 200,
+  nearMissReward: 50,
+  airTimeReward: 100,
 };
+
+// --------------------------------------------------------------- rewind
+export const REWIND = {
+  seconds: 4,      // how far back a rewind reaches
+  usesPerRace: 3,  // limited uses per race
+  rate: 30,        // snapshots per second
+};
+
+// -------------------------------------------------------- radio stations
+// 3 procedural synthwave stations (Forza Horizon radio feel). Keys 1/2/3.
+export const RADIO = [
+  { id: 'neon', name: 'NEON FM', tag: 'Synthwave Drive', bpm: 112, root: 55, minor: true, wave: 'sawtooth' },
+  { id: 'midnight', name: 'MIDNIGHT FM', tag: 'Bass Pulse', bpm: 128, root: 49, minor: true, wave: 'square' },
+  { id: 'sunset', name: 'SUNSET FM', tag: 'Retro Cruise', bpm: 96, root: 65.41, minor: false, wave: 'triangle' },
+];
