@@ -81,8 +81,10 @@ export function createGame(canvas) {
     const rivals = [];
     if (mode === 'boss' && bossDef) {
       const b = { ...bossDef, state: makeCarState({
-        topSpeed: 9400 * DIFFICULTY[profile.settings.difficulty].speed * bossDef.skill,
-        accel: 6400, grip: 0.7, nosPower: 1.6, nosMax: 4, mass: 1.6, driftCharge: 0.4,
+        // Bosses are tuned to be beatable: a top speed near the player's, so
+        // the duel is decided by cornering and NOS use, not raw pace.
+        topSpeed: 7600 * DIFFICULTY[profile.settings.difficulty].speed * bossDef.skill,
+        accel: 6400, grip: 0.7, nosPower: 1.35, nosMax: 3, mass: 1.6, driftCharge: 0.4,
       }), boss: true, color: bossDef.color, underglow: '#ff2e88' };
       b.state.z = 0; b.state.x = 0.55;
       rivals.push(b);
@@ -170,6 +172,7 @@ export function createGame(canvas) {
     const speed01 = car.speed / car.topSpeed;
     let brake = Math.abs(ca) > 4 && speed01 > 0.75;
     if (r.style === 'rammer') brake = Math.abs(ca) > 5 && speed01 > 0.82;
+    if (r.style === 'technical') brake = Math.abs(ca) > 3 && speed01 > 0.7;
     return {
       gas: !brake,
       brake,
@@ -220,9 +223,22 @@ export function createGame(canvas) {
 
     for (const r of race.rivals) {
       const st = r.state;
-      if (st.finished) continue;
       const rs = track.segments[Math.floor(st.z / SEG_LEN) % track.totalSegments];
       const rf = rs.fork ? { active: true, dx: 2.2, half: 0.45 } : null;
+      if (st.finished) {
+        // Cruise past the line at moderate speed so a finished car never sits
+        // on the racing line as a hazard for cars still racing.
+        const cruise = { gas: true, brake: false,
+          steer: Math.max(-1, Math.min(1, (0 - st.x) * 1.2)), drift: false, nos: false };
+        const savedTop = st.topSpeed;
+        st.topSpeed = Math.min(savedTop, 3200);
+        stepCar(st, cruise, rs, { dt, relics: new Set(), fork: rf, trackGrip: track.theme.grip, slipstream: false, finalLap: false });
+        st.topSpeed = savedTop;
+        // stepCar's gas accel fights its own decay, so clamp hard: a finished
+        // car cruises at 3200, it does not keep racing at 4600.
+        if (st.speed > 3200) st.speed = 3200;
+        continue;
+      }
       const diff = (player.z - st.z) / track.length;
       let bandTop = st.topSpeed;
       if (diff > 0.05) bandTop *= 1.06;
@@ -250,6 +266,7 @@ export function createGame(canvas) {
     }
 
     for (const r of race.rivals) {
+      if (r.state.finished) continue;
       if (collideCars(player, r.state, relics())) {
         audio.crash();
         spawnSparks(player);
@@ -257,7 +274,9 @@ export function createGame(canvas) {
       }
     }
     for (let i = 0; i < race.rivals.length; i++) {
+      if (race.rivals[i].state.finished) continue;
       for (let j = i + 1; j < race.rivals.length; j++) {
+        if (race.rivals[j].state.finished) continue;
         collideCars(race.rivals[i].state, race.rivals[j].state, new Set());
       }
     }
@@ -375,7 +394,16 @@ export function createGame(canvas) {
   function standings() {
     const all = [{ name: 'YOU', color: carColor(), car: race.player, me: true }];
     for (const r of race.rivals) all.push({ name: r.name, color: r.color, car: r.state, me: false });
-    all.sort((a, b) => b.car.z - a.car.z);
+    // Finished cars rank by finish time (earliest first); the rest by distance.
+    // (A car that finished first must not lose its place to a later finisher
+    // just because its z froze at the line while the other kept driving.)
+    all.sort((a, b) => {
+      const af = a.car.finished, bf = b.car.finished;
+      if (af && bf) return a.car.finishTime - b.car.finishTime;
+      if (af) return -1;
+      if (bf) return 1;
+      return b.car.z - a.car.z;
+    });
     return all;
   }
 
@@ -765,5 +793,9 @@ export function createGame(canvas) {
     },
     setAutopilot(v) { autopilot = v; },
     debugStart(trackId) { startRace(trackId || 'coast', 'single'); },
+    debugBoss(bossId) {
+      const b = bossById(bossId || 'wraith');
+      startRace(b.track, 'boss', b);
+    },
   };
 }
