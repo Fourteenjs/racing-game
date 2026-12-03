@@ -1,5 +1,6 @@
-// Bootstrap for Neon Velocity. Creates the game on #game and exposes the
-// debug handle window.__neonvelocity for headless tests.
+// Bootstrap for Neon Velocity — Ultimate Edition.
+// Creates the game on #game and exposes the debug handle
+// window.__neonvelocity for headless play-tests.
 
 import { createGame } from './game.js';
 

@@ -1,9 +1,10 @@
-// Neon Velocity — Sunset Grand Prix, a best-racing-game-20261202-2000 entry
-// (Node 22, standard library only). The game is plain static files under
-// game/ (game/index.html and its ES modules, no library and no network
-// request). This program copies game/ and screenshots/ from beside this file
-// to /output and writes /output/dossier.json, the summary the judge reads,
-// with the vendored make.fun library.
+// Neon Velocity — Sunset Grand Prix, ULTIMATE EDITION.
+// Entry for best-racing-game-20261202-2000 (Node 22, standard library only).
+// The game is plain static files under game/ (game/index.html and its ES
+// modules, no library, no network request at runtime). This program copies
+// game/ and screenshots/ from beside this file to /output and writes
+// /output/dossier.json, the summary the judge reads, with the vendored
+// make.fun library.
 //
 // Serve it locally with `node serve.ts`, then open http://localhost:8080.
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:

@@ -1,0 +1,162 @@
+// Cars, upgrades, relics, rivals and bosses for Neon Velocity — Ultimate Edition.
+// All numbers are game data, tuned so a starter car can win Sunset Coast on
+// Rookie and a fully tuned Phantom Hyper can challenge THE SOVEREIGN.
+
+export const PALETTE = [
+  { id: 'magenta', name: 'Cyber Magenta', hex: '#ff2e88' },
+  { id: 'cyan', name: 'Electric Cyan', hex: '#00e5ff' },
+  { id: 'orange', name: 'Sunset Orange', hex: '#ff7a2a' },
+  { id: 'lime', name: 'Toxic Lime', hex: '#a6ff00' },
+  { id: 'black', name: 'Midnight Black', hex: '#1a1a26' },
+  { id: 'gold', name: 'Gold Chrome', hex: '#ffd319' },
+];
+
+// topSpeed in world units/sec, accel in units/sec^2, grip 0..1 (steering
+// authority), nosPower multiplier while boosting, nosMax seconds of tank,
+// mass (heavier = shoves rivals, slower accel), driftCharge (NOS per drift sec)
+export const CARS = [
+  {
+    id: 'spectre', name: 'Spectre GT', tag: 'STARTER',
+    desc: 'Classic 80s sports car. Balanced in speed, acceleration and handling.',
+    color: '#ff2e88', topSpeed: 8200, accel: 5200, grip: 0.62, nosPower: 1.5,
+    nosMax: 3.2, mass: 1.0, driftCharge: 0.5, price: 0,
+  },
+  {
+    id: 'valkyrie', name: 'Valkyrie Drift', tag: 'DRIFT',
+    desc: 'Light coupe with razor steering. Charges NOS twice as fast while drifting.',
+    color: '#00e5ff', topSpeed: 8600, accel: 5800, grip: 0.78, nosPower: 1.55,
+    nosMax: 3.4, mass: 0.85, driftCharge: 1.0, price: 800,
+  },
+  {
+    id: 'titan', name: 'Titan Muscle', tag: 'POWER',
+    desc: 'Heavy muscle car. Huge top speed and mass — shoves rivals aside.',
+    color: '#ff7a2a', topSpeed: 9200, accel: 4600, grip: 0.5, nosPower: 1.45,
+    nosMax: 3.0, mass: 1.5, driftCharge: 0.35, price: 1500,
+  },
+  {
+    id: 'phantom', name: 'Phantom Hyper', tag: 'AERO',
+    desc: 'Futuristic aero supercar. Extreme acceleration, almost no drag.',
+    color: '#b45cff', topSpeed: 9000, accel: 6800, grip: 0.66, nosPower: 1.65,
+    nosMax: 3.8, mass: 0.9, driftCharge: 0.55, price: 2600,
+  },
+  {
+    id: 'omega', name: 'Omega Prototype', tag: 'BOSS REWARD',
+    desc: 'Experimental plasma racer. Unlocked only by beating THE SOVEREIGN.',
+    color: '#ffd319', topSpeed: 9900, accel: 7200, grip: 0.72, nosPower: 1.8,
+    nosMax: 4.5, mass: 0.95, driftCharge: 0.7, price: 0, bossOnly: true,
+  },
+];
+
+export function carById(id) {
+  return CARS.find((c) => c.id === id) || CARS[0];
+}
+
+// ------------------------------------------------------------ upgrades
+// 4 categories x 4 levels. cost in CR. Each level multiplies the stat.
+export const UPGRADES = [
+  { id: 'engine', name: 'Engine', desc: 'Top speed +6% per level', max: 4,
+    costs: [200, 450, 900, 1600], apply: (s, lv) => { s.topSpeed *= 1 + 0.06 * lv; } },
+  { id: 'turbo', name: 'Turbocharger', desc: 'Acceleration +8% per level', max: 4,
+    costs: [200, 450, 900, 1600], apply: (s, lv) => { s.accel *= 1 + 0.08 * lv; } },
+  { id: 'tires', name: 'Tires & Suspension', desc: 'Grip +7% and drift stability per level', max: 4,
+    costs: [200, 450, 900, 1600], apply: (s, lv) => { s.grip = Math.min(0.92, s.grip * (1 + 0.07 * lv)); s.driftCharge *= 1 + 0.1 * lv; } },
+  { id: 'nitrous', name: 'Nitrous System', desc: 'NOS tank +20% and boost power +5% per level', max: 4,
+    costs: [250, 500, 1000, 1800], apply: (s, lv) => { s.nosMax *= 1 + 0.2 * lv; s.nosPower *= 1 + 0.05 * lv; } },
+];
+
+// Apply owned upgrades (levels: {engine: n, turbo: n, ...}) to a base stat set.
+export function applyUpgrades(car, levels) {
+  const s = { topSpeed: car.topSpeed, accel: car.accel, grip: car.grip,
+    nosPower: car.nosPower, nosMax: car.nosMax, mass: car.mass, driftCharge: car.driftCharge };
+  for (const u of UPGRADES) {
+    const lv = levels[u.id] || 0;
+    if (lv > 0) u.apply(s, lv);
+  }
+  return s;
+}
+
+export function upgradeCost(id, level) {
+  const u = UPGRADES.find((x) => x.id === id);
+  return u ? u.costs[level] : 0;
+}
+
+// --------------------------------------------------------------- relics
+// 12 passive perks. Equip at most 3 at once. Each has a CR price.
+export const RELICS = [
+  { id: 'driftking', name: 'Drift King', cost: 600,
+    desc: 'NOS fills 2x faster while drifting.' },
+  { id: 'spikes', name: 'Bumper Spikes', cost: 500,
+    desc: 'Hitting a rival costs you no speed.' },
+  { id: 'oilproof', name: 'Oil Immunity', cost: 450,
+    desc: 'Immune to oil slicks.' },
+  { id: 'slipmaster', name: 'Slipstream Master', cost: 550,
+    desc: 'Big speed boost when tailing a rival.' },
+  { id: 'launch', name: 'Starting Boost', cost: 400,
+    desc: 'Launch hard the instant the light goes green.' },
+  { id: 'aero', name: 'Aero Tune', cost: 500,
+    desc: '+4% top speed while NOS is not active.' },
+  { id: 'light', name: 'Lightweight Frame', cost: 650,
+    desc: 'Acceleration +6%, top speed -2%.' },
+  { id: 'recycler', name: 'Nitro Recycler', cost: 450,
+    desc: 'Nitro canisters refill +50% instead of +35%.' },
+  { id: 'corner', name: 'Cornering Pro', cost: 550,
+    desc: 'Steering +10% at high speed.' },
+  { id: 'guard', name: 'Crash Guard', cost: 400,
+    desc: 'Wall scrape penalty halved.' },
+  { id: 'lucky', name: 'Lucky Draft', cost: 350,
+    desc: 'Slipstream range doubled.' },
+  { id: 'fury', name: 'Final Lap Fury', cost: 700,
+    desc: '+8% top speed on the final lap.' },
+];
+
+export function relicById(id) {
+  return RELICS.find((r) => r.id === id);
+}
+
+// --------------------------------------------------------------- rivals
+// 5 regular rivals with distinct driving personalities. skill 0..1 scales
+// their top speed and cornering; style changes aggression and line choice.
+export const RIVALS = [
+  { id: 'vex', name: 'VEX', color: '#ff3b30', skill: 0.86, style: 'rammer',
+    desc: 'Aggressive rammer. Will shove you off your line.' },
+  { id: 'nova', name: 'NOVA', color: '#00e5ff', skill: 0.9, style: 'technical',
+    desc: 'Clean technical driver. Perfect in corners, weak on straights.' },
+  { id: 'orion', name: 'ORION', color: '#ffd319', skill: 0.88, style: 'straight',
+    desc: 'Straight-line specialist. Untouchable on long sweepers.' },
+  { id: 'luna', name: 'LUNA', color: '#b45cff', skill: 0.84, style: 'steady',
+    desc: 'Steady and mistake-free. Never spins, never crashes.' },
+  { id: 'blaze', name: 'BLAZE', color: '#ff7a2a', skill: 0.92, style: 'rammer',
+    desc: 'The fastest rival. Aggressive, fearless, always hunting you.' },
+];
+
+// --------------------------------------------------------------- bosses
+// 3 mini-bosses (1v1 duels after each 2-track series) + THE SOVEREIGN.
+export const BOSSES = [
+  { id: 'wraith', name: 'WRAITH', color: '#8a2be2', skill: 0.94, track: 'city',
+    desc: 'Mini-boss I. A ghost in the neon fog that drops EMP mines.' },
+  { id: 'nightmare', name: 'NIGHTMARE', color: '#ff2e63', skill: 0.96, track: 'dock',
+    desc: 'Mini-boss II. A nightmare of steel that blocks the shortcut.' },
+  { id: 'eclipse', name: 'ECLIPSE', color: '#1a1a26', skill: 0.97, track: 'cavern',
+    desc: 'Mini-boss III. Total darkness — only its underglow gives it away.' },
+  { id: 'sovereign', name: 'THE SOVEREIGN', color: '#0a0a0a', skill: 1.0, track: 'orbital',
+    desc: 'FINAL BOSS. A giant dark-aura car that drops energy obstacles behind it. Beat it to unlock the Omega Prototype and the champion crown (+2,500 CR).' },
+];
+
+export function bossById(id) {
+  return BOSSES.find((b) => b.id === id);
+}
+
+// Championship series: every 2 tracks, then a boss duel.
+export const SERIES = [
+  { tracks: ['coast', 'city'], boss: 'wraith' },
+  { tracks: ['dock', 'volcano'], boss: 'nightmare' },
+  { tracks: ['cavern', 'orbital'], boss: 'eclipse' },
+];
+export const FINAL_BOSS = 'sovereign';
+
+// AI difficulty: scales rival top speed and how clean they drive.
+export const DIFFICULTY = {
+  rookie: { name: 'Rookie', speed: 0.88, mistakes: 0.25 },
+  pro: { name: 'Pro', speed: 0.95, mistakes: 0.1 },
+  ace: { name: 'Ace', speed: 1.0, mistakes: 0.02 },
+};
